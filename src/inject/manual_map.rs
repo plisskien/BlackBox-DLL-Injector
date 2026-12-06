@@ -131,12 +131,14 @@ pub fn inject(h: HANDLE, arch: Arch, dll_path: &str, image: &[u8], opts: &Inject
         }
 
         // --- Step C: base relocations ---
+        log(&super::phase_line(super::PHASE_RELOC));
         if delta != 0 {
             let applied = parse::apply_relocations(&mut mapped, &pe, delta)?;
             log(&format!("[*] Applied {} relocations (delta {:#x})", applied, delta));
         }
 
         // --- Step D: import resolution ---
+        log(&super::phase_line(super::PHASE_IMPORTS));
         let mods = remote_modules(h, arch)?;
         let resolved = resolve_imports(h, arch, image, &pe, &mods, &mut mapped, opts, log)?;
         log(&format!("[*] Resolved {} imports", resolved));
@@ -145,6 +147,7 @@ pub fn inject(h: HANDLE, arch: Arch, dll_path: &str, image: &[u8], opts: &Inject
         remote_write(h, base, &mapped)?;
 
         // --- Step E: section protections (before any of the image runs) ---
+        log(&super::phase_line(super::PHASE_PROTECT));
         apply_protections(h, &pe, base, log);
 
         // --- Step F: register unwind data so SEH/C++ exceptions can unwind ---
@@ -153,9 +156,11 @@ pub fn inject(h: HANDLE, arch: Arch, dll_path: &str, image: &[u8], opts: &Inject
         }
 
         // --- Step G: TLS directory + TLS callbacks ---
+        log(&super::phase_line(super::PHASE_TLS));
         let tls = setup_tls(h, arch, base, &mapped, &pe, opts.effective_hide_thread(), log, &mut unsafe_to_free)?;
 
         // --- Step H: DllMain (skipped for images without an entry point) ---
+        log(&super::phase_line(super::PHASE_DLLMAIN));
         if pe.address_of_entry_point == 0 {
             log("[*] Image has no entry point - DllMain not called (resource-only DLL)");
         } else {

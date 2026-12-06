@@ -27,6 +27,8 @@ pub const WM_APP_MOVE_ROW_TO: u32 = WM_APP + 6;
 pub const WM_APP_FILE_OPTIONS: u32 = WM_APP + 7;
 // Remove selected row(s) from the list (Delete key)
 pub const WM_APP_DELETE_ROW: u32 = WM_APP + 9;
+// Picker list scrolled: load icons for the newly visible rows right away
+pub const WM_APP_PICKER_VISIBLE: u32 = WM_APP + 10;
 
 // Columns of the DLL list. The order column is the injection position, the method column
 // the per-file method, the delay column the per-file wait, and the dots in the last cell
@@ -69,8 +71,8 @@ const LOGO_ICO: &[u8] = include_bytes!("../assets/blackbox.ico");
 const BASE_CLIENT_W: i32 = 520;
 const BASE_CLIENT_H: i32 = 553;
 
-const BASE_SETTINGS_W: i32 = 490;
-const BASE_SETTINGS_H: i32 = 822;
+const BASE_SETTINGS_W: i32 = 520;
+const BASE_SETTINGS_H: i32 = 476;
 
 const BASE_PICKER_W: i32 = 480;
 const BASE_PICKER_H: i32 = 540;
@@ -93,11 +95,6 @@ const CBS_OWNERDRAWFIXED_C: u32 = 0x0010;
 const CBS_HASSTRINGS_C: u32 = 0x0200;
 const CB_GETLBTEXT: u32 = 0x0148;
 const CB_SETITEMHEIGHT: u32 = 0x0153;
-const LVM_SETIMAGELIST: u32 = LVM_FIRST_ID + 3;
-const LVSIL_SMALL: WPARAM = 1;
-const LVIF_IMAGE_C: u32 = 0x0002;
-const ILC_COLOR32: u32 = 0x0020;
-const ILC_MASK: u32 = 0x0001;
 #[allow(dead_code)]
 const LVN_ITEMCHANGED_C: u32 = 0u32.wrapping_sub(100) - 1;
 const NM_CUSTOMDRAW_C: u32 = 0u32.wrapping_sub(12);
@@ -115,8 +112,6 @@ const WM_SETREDRAW: u32 = 0x000B;
 const WM_GETICON: u32 = 0x007F;
 const WM_TIMER: u32 = 0x0113;
 const DPI_AWARENESS_PER_MONITOR_V2: isize = -4;
-const ILD_TRANSPARENT_C: u32 = 0x0001;
-const I_IMAGENONE_C: i32 = -2;
 const VK_ESCAPE_C: usize = 0x1B;
 const VK_RETURN_C: usize = 0x0D;
 const VK_DELETE_C: usize = 0x2E;
@@ -131,14 +126,6 @@ const R_CARD: i32 = 10;
 const R_BUTTON: i32 = 8;
 const R_INPUT: i32 = 6;
 const R_CHECK: i32 = 4;
-
-#[link(name = "comctl32")]
-extern "system" {
-    fn ImageList_Create(cx: i32, cy: i32, flags: u32, cInitial: i32, cGrow: i32) -> HANDLE;
-    fn ImageList_Destroy(himl: HANDLE) -> BOOL;
-    fn ImageList_ReplaceIcon(himl: HANDLE, i: i32, hicon: HICON) -> i32;
-    fn ImageList_Draw(himl: HANDLE, i: i32, hdcDst: HDC, x: i32, y: i32, fStyle: u32) -> BOOL;
-}
 
 #[link(name = "gdi32")]
 extern "system" {
@@ -297,7 +284,6 @@ const IDC_SET_CLOSE: i32 = 303;
 const IDC_SET_STEALTH: i32 = 304;
 const IDC_SET_ERASE: i32 = 305;
 const IDC_SET_HIDE: i32 = 306;
-const IDC_SET_HDBG: i32 = 307;
 const IDC_DELAY: i32 = 308;
 const IDC_DELAY_BETWEEN: i32 = 309;
 const IDC_SCRAMBLE_BTN: i32 = 310;
@@ -332,16 +318,39 @@ static LOG_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 const LOG_LINE_H: i32 = 20;
 const MAX_LOG_LINES: usize = 2000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Inject-button progress labels, indexed by the inject::PHASE_* ids
+const PHASE_NAMES: [&str; 7] = [
+    "Allocating",
+    "Relocations",
+    "Imports",
+    "Section protections",
+    "TLS / PDB",
+    "DllMain",
+    "Verifying",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogLevel {
     Info,
     Success,
     Warn,
     Error,
+    /// Start of an injection run: drawn as a labeled rule instead of plain text
+    Separator,
+}
+
+/// Marks a log line as a run separator. No normal log line starts with this.
+const LOG_SEP_PREFIX: &str = "── ";
+
+/// Builds the separator line posted at the start of each injection run.
+pub fn log_separator_line(label: &str) -> String {
+    format!("{LOG_SEP_PREFIX}{label}")
 }
 
 fn log_level_for(text: &str) -> LogLevel {
-    if text.starts_with("[+]") {
+    if text.starts_with(LOG_SEP_PREFIX) {
+        LogLevel::Separator
+    } else if text.starts_with("[+]") {
         LogLevel::Success
     } else if text.starts_with("[!]") {
         LogLevel::Error
@@ -428,49 +437,59 @@ struct App {
     panel_brush: HBRUSH,
     input_brush: HBRUSH,
     injecting: bool,
+    /// Live injection phase for the Inject button (None until the backend reports one)
+    inject_phase: Option<u32>,
+    inject_started: Option<std::time::Instant>,
     proc_title: String,
     proc_sub: String,
     proc_icon: Option<HICON>,
     arch_cache: HashMap<String, &'static str>,
     picker_cache: PickerCache,
+    /// Divides the 100 ms target timer so expensive lookups run at 2 Hz, not 10 Hz
+    status_tick: u32,
     /// Process name whose per-process profile is currently loaded
     active_profile: String,
     /// Colored activity log shown in the panel at the bottom
     log: Vec<(LogLevel, String)>,
-    /// Log scroll position; 0 keeps the newest line visible
-    #[allow(dead_code)]
+    /// Log scroll position in wrapped lines above the newest; 0 stays pinned to the bottom
     log_scroll: i32,
     /// Wrapped-line metrics from the last paint (used by the scrollbar input)
-    #[allow(dead_code)]
     log_total: usize,
-    #[allow(dead_code)]
     log_visible: usize,
-    /// Wrapped lines as drawn, used by selection hit-testing
+    /// Wrapped lines as drawn; the scroll cache, kept in step with `log` incrementally
     log_wrapped: Vec<(String, LogLevel)>,
+    /// Wrapped line count per raw log entry, so cap-trimmed entries leave the cache cheaply
+    log_entry_lines: Vec<usize>,
+    /// Text width the wrap cache was built for; a different width forces a full re-wrap
+    log_wrap_w: i32,
+    /// Raw entries dropped by the MAX_LOG_LINES cap since the cache was last updated
+    log_trimmed: usize,
     #[allow(dead_code)]
     log_sel_anchor: Option<(usize, usize)>,
     #[allow(dead_code)]
     log_sel_end: Option<(usize, usize)>,
     #[allow(dead_code)]
     log_selecting: bool,
-    #[allow(dead_code)]
+    /// Thumb drag: whether the scrollbar thumb is held, and the grab point inside it
     log_drag: bool,
-    #[allow(dead_code)]
     log_drag_offset: i32,
+    /// Unspent wheel delta, so high-resolution wheels scroll proportionally
+    log_wheel_acc: i32,
 }
 
-// Icon image list and per-process lookups kept across picker openings, so a reopened picker
-// only fetches icons and architectures for processes it hasn't seen before.
+// Per-process icons and architecture lookups kept across picker openings, so a reopened
+// picker only fetches what it hasn't seen before. Icons are plain HICONs drawn with
+// DrawIconEx (the same path as the preview card): a shared image list kept losing rows'
+// icons once its strip overflowed, and its indices could go stale between openings.
 struct PickerCache {
-    himl: HANDLE,
-    himl_scale: u32,
-    icons: HashMap<String, i32>,
+    icon_scale: u32,
+    icons: HashMap<String, HICON>,
     arch: HashMap<u32, Option<crate::process::Arch>>,
 }
 
 impl PickerCache {
     fn new() -> Self {
-        PickerCache { himl: std::ptr::null_mut(), himl_scale: 0, icons: HashMap::new(), arch: HashMap::new() }
+        PickerCache { icon_scale: 0, icons: HashMap::new(), arch: HashMap::new() }
     }
 }
 
@@ -713,6 +732,7 @@ struct LvHitTestInfo {
 // Keeps DOTS_HOVER_ROW in step with the mouse, and repaints the list when it changes
 unsafe fn track_dots_hover(hwnd: HWND, msg: u32, lp: LPARAM) {
     use std::sync::atomic::Ordering::Relaxed;
+    let prev = DOTS_HOVER_ROW.load(Relaxed);
     let mut row = -1;
     if msg == WM_MOUSEMOVE {
         let mut hit = LvHitTestInfo {
@@ -723,14 +743,17 @@ unsafe fn track_dots_hover(hwnd: HWND, msg: u32, lp: LPARAM) {
         if hit.iItem >= 0 && hit.iSubItem == LIST_ACTIONS_COL {
             row = hit.iItem;
         }
-        // Asks for WM_MOUSELEAVE, so the hover clears when the pointer leaves the list
-        let mut tme = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
-            dwHoverTime: 0,
-        };
-        TrackMouseEvent(&mut tme);
+        // Ask for WM_MOUSELEAVE once when the pointer first enters a dots cell, not on every
+        // move. Re-arming each move was wasteful and kept resetting the leave tracking.
+        if row >= 0 && prev < 0 {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
+        }
     }
     if DOTS_HOVER_ROW.swap(row, Relaxed) != row {
         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -856,6 +879,17 @@ unsafe extern "system" fn dark_listview_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
     let orig = GetPropW(hwnd, wstr("OrigLVProc").as_ptr()) as isize;
     if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
         track_dots_hover(hwnd, msg, lp);
+    }
+    // Picker list: scrolling changes which rows are on screen. Tell the dialog to fetch their
+    // icons at once. The main module list has no PickerState on its parent and is skipped.
+    if msg == 0x0115 /* WM_VSCROLL */
+        || msg == 0x020A /* WM_MOUSEWHEEL */
+        || (msg == WM_KEYDOWN && matches!(wp, 0x21 | 0x22 | 0x23 | 0x24 | 0x26 | 0x28))
+    {
+        let parent = GetParent(hwnd);
+        if !GetPropW(parent, wstr("PickerState").as_ptr()).is_null() {
+            let _ = PostMessageW(parent, WM_APP_PICKER_VISIBLE, 0, 0);
+        }
     }
     if msg == WM_SETCURSOR && DOTS_HOVER_ROW.load(std::sync::atomic::Ordering::Relaxed) >= 0 {
         // A hand over the dots shows they can be clicked
@@ -2112,7 +2146,8 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT, scale: u32) {
             };
             gdi32::SetBkMode(hdc, gdi32::TRANSPARENT);
             gdi32::SetTextColor(hdc, if checked { C_TEXT_BODY } else { 0x00B0B0B0 });
-            gdi32::DrawTextW(hdc, buf.as_ptr(), len, &mut trc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
+            // Narrow cards must ellipsize a long label, not cut it mid-glyph
+            gdi32::DrawTextW(hdc, buf.as_ptr(), len, &mut trc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG | 0x00008000 /* DT_END_ELLIPSIS */);
         }
         return;
     }
@@ -2530,6 +2565,11 @@ unsafe fn poll_target_process_status(hwnd: HWND, app: &mut App) {
 
     let trimmed = proc_name.trim();
     let scale = resolve_scale(app.settings.ui_scale);
+    // Cheap liveness stays at 100 ms. The expensive lookups (system-wide window enumeration
+    // for the title, a full process snapshot while waiting) run every fifth tick (2 Hz) so
+    // they stop dominating the UI thread.
+    app.status_tick = app.status_tick.wrapping_add(1);
+    let slow = app.status_tick % 5 == 0;
 
     if trimmed.is_empty() {
         if current_pid != 0 || app.proc_sub != "PID: N/A" {
@@ -2545,17 +2585,19 @@ unsafe fn poll_target_process_status(hwnd: HWND, app: &mut App) {
     }
 
     if current_pid > 0 && is_pid_alive_matching(current_pid, trimmed) {
-        // Target is actively running: keep title in sync if it changes
-        let title = find_main_window_title(current_pid);
-        let title_display = if title.is_empty() { trimmed.to_string() } else { title };
-        let sub = format!("PID: {} (0x{:X})", current_pid, current_pid);
-        if app.proc_title != title_display || app.proc_sub != sub {
-            app.proc_title = title_display;
-            app.proc_sub = sub;
-            invalidate_target_card(hwnd, scale);
+        // Target is actively running: keep title in sync if it changes (at 2 Hz)
+        if slow {
+            let title = find_main_window_title(current_pid);
+            let title_display = if title.is_empty() { trimmed.to_string() } else { title };
+            let sub = format!("PID: {} (0x{:X})", current_pid, current_pid);
+            if app.proc_title != title_display || app.proc_sub != sub {
+                app.proc_title = title_display;
+                app.proc_sub = sub;
+                invalidate_target_card(hwnd, scale);
+            }
         }
-    } else {
-        // Process is closed or unlinked: check if a running instance exists
+    } else if slow {
+        // Process is closed or unlinked: check if a running instance exists (at 2 Hz)
         if let Some(found) = crate::process::find_by_name(trimmed) {
             let new_pid = found.pid;
             app.shared.lock().unwrap().target_pid = new_pid;
@@ -3326,9 +3368,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let code = hiword(wp as u32);
 
             if id == IDC_PROC_EDIT && code == 0x0300 /* EN_CHANGE */ {
-                update_process_info(hwnd, app);
                 sync_ui_to_settings(hwnd, app);
-                // Let the typing settle, then swap in that process' saved setup
+                // Debounce: resolve the process and swap in its saved setup only after typing
+                // settles, so a full process snapshot + icon lookup does not run per keystroke.
                 SetTimer(hwnd, PROFILE_TIMER_ID, PROFILE_TIMER_MS, None);
             } else if id == IDC_MAIN_METHOD && (code == 1 /* CBN_SELCHANGE */ || code == 8 /* CBN_CLOSEUP */) {
                 let cb = GetDlgItem(hwnd, IDC_MAIN_METHOD);
@@ -3410,10 +3452,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             if wp == PROFILE_TIMER_ID {
                 KillTimer(hwnd, PROFILE_TIMER_ID);
+                update_process_info(hwnd, app);
                 maybe_switch_profile(hwnd, app);
                 0
             } else if wp == TARGET_REFRESH_TIMER_ID {
                 poll_target_process_status(hwnd, app);
+                // Live phase + elapsed time on the Inject button while a run is in flight
+                if app.injecting {
+                    let elapsed = app.inject_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                    let phase = app.inject_phase.and_then(|p| PHASE_NAMES.get(p as usize).copied()).unwrap_or("Starting");
+                    let label = format!("{phase}… {elapsed:.1}s");
+                    let b = GetDlgItem(hwnd, IDC_INJECT);
+                    if !b.is_null() {
+                        SetWindowTextW(b, wstr(&label).as_ptr());
+                    }
+                }
                 0
             } else {
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -3453,6 +3506,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_INJECT_DONE => {
             app.injecting = false;
+            app.inject_phase = None;
+            app.inject_started = None;
             let b_inj = GetDlgItem(hwnd, IDC_INJECT);
             SetWindowTextW(b_inj, wstr("Inject").as_ptr());
             EnableWindow(b_inj, 1);
@@ -4142,6 +4197,18 @@ unsafe fn on_inject_click(hwnd: HWND, app: &mut App) {
         return;
     }
 
+    // One labeled rule per run, so consecutive injections stay visually apart in the log
+    let sep_target = if proc_name.trim().is_empty() {
+        format!("PID {final_pid}")
+    } else {
+        format!("{} (PID {})", proc_name.trim(), final_pid)
+    };
+    let sep_method = Settings::METHODS
+        .get(app.settings.method as usize)
+        .map(|m| m.split(" (").next().unwrap_or(m))
+        .unwrap_or("unknown");
+    push_log(app, &log_separator_line(&format!("Inject → {sep_target} · {sep_method}")));
+
     // Check the queue before touching the target: missing files, wrong architecture, a module
     // that is already loaded, missing VC++ runtime. Fatal problems abort with a clear reason.
     let problems = crate::queue::validate(final_pid, &modules);
@@ -4212,8 +4279,10 @@ unsafe fn on_inject_click(hwnd: HWND, app: &mut App) {
     };
 
     app.injecting = true;
+    app.inject_phase = None;
+    app.inject_started = Some(std::time::Instant::now());
     let b_inj = GetDlgItem(hwnd, IDC_INJECT);
-    SetWindowTextW(b_inj, wstr("Injecting...").as_ptr());
+    SetWindowTextW(b_inj, wstr("Starting… 0.0s").as_ptr());
     EnableWindow(b_inj, 0);
 
     let hwnd_usize = hwnd as usize;
@@ -4607,7 +4676,9 @@ unsafe fn unload_rows(hwnd: HWND, app: &mut App, rows: &[i32], wipe: bool) {
             post_ui_log(hwnd, &format!("[*] Unloading {name}..."));
             let logger = |line: &str| post_ui_log(hwnd, line);
             match crate::queue::unload(pid, &name, wipe, &logger) {
-                Ok(()) => post_ui_log(hwnd, &format!("[+] Unloaded {name}")),
+                Ok(true) => post_ui_log(hwnd, &format!("[+] Unloaded {name}")),
+                // Manual map: headers erased but the module stays mapped - not a success
+                Ok(false) => post_ui_log(hwnd, &format!("[-] {name}: headers erased, but a manual-mapped module stays in memory")),
                 Err(e) => post_ui_log(hwnd, &format!("[!] Could not unload {name}: {e}")),
             }
         }
@@ -5125,6 +5196,45 @@ struct ReportView {
     wrapped: Vec<String>,
     wrap_w: i32,
     offset: usize,
+    /// Unspent wheel delta, so high-resolution wheels scroll proportionally
+    wheel_acc: i32,
+}
+
+/// Accumulates raw wheel delta and returns whole 120-delta notches (positive = wheel up).
+/// High-resolution wheels and touchpads send many small deltas per physical notch; scrolling
+/// a fixed step per message made one small move jump pages.
+fn wheel_notches(acc: &mut i32, delta: i32) -> i32 {
+    *acc += delta;
+    let notches = *acc / 120;
+    *acc %= 120;
+    notches
+}
+
+// Thumb geometry of the thin dark scrollbar shared by the report view and the activity log.
+// `offset` is the first visible line from the top; returns (thumb_top, thumb_h) relative to a
+// track of height track_h. Pure math, kept apart from the drawing so it can be tested.
+fn scrollbar_thumb(track_h: i32, visible: usize, total: usize, offset: usize, min_thumb: i32) -> (i32, i32) {
+    let track_h = track_h.max(1);
+    let thumb_h = (((visible as f32 / total.max(1) as f32) * track_h as f32).max(min_thumb as f32) as i32).min(track_h);
+    let max_off = total.saturating_sub(visible);
+    let max_top = track_h - thumb_h;
+    let frac = if max_off > 0 { offset.min(max_off) as f32 / max_off as f32 } else { 0.0 };
+    ((max_top as f32 * frac) as i32, thumb_h)
+}
+
+// Track + thumb in the same style as the process list's dark scrollbar. Returns the thumb
+// rect so callers can hit-test it for dragging.
+unsafe fn draw_thin_scrollbar(hdc: HDC, bar_x: i32, track_top: i32, track_h: i32, bar_w: i32, visible: usize, total: usize, offset: usize, scale: u32) -> RECT {
+    let track = RECT { left: bar_x, top: track_top, right: bar_x + bar_w, bottom: track_top + track_h };
+    let tb = gdi32::CreateSolidBrush(C_PANEL_BORDER);
+    gdi32::FillRect(hdc, &track, tb);
+    let _ = gdi32::DeleteObject(tb);
+    let (top, thumb_h) = scrollbar_thumb(track_h, visible, total, offset, s(18, scale));
+    let thumb = RECT { left: bar_x, top: track_top + top, right: bar_x + bar_w, bottom: track_top + top + thumb_h };
+    let thb = gdi32::CreateSolidBrush(C_TEXT_MUTED);
+    gdi32::FillRect(hdc, &thumb, thb);
+    let _ = gdi32::DeleteObject(thb);
+    thumb
 }
 
 unsafe fn report_view_paint(hwnd: HWND, vp: *mut ReportView) {
@@ -5182,20 +5292,7 @@ unsafe fn report_view_paint(hwnd: HWND, vp: *mut ReportView) {
         }
 
         if total > visible {
-            let bar_x = w - pad - bar_w;
-            let track = RECT { left: bar_x, top: pad, right: bar_x + bar_w, bottom: h - pad };
-            let tb = gdi32::CreateSolidBrush(C_PANEL_BORDER);
-            gdi32::FillRect(hdc, &track, tb);
-            let _ = gdi32::DeleteObject(tb);
-            let track_h = (h - pad * 2).max(1);
-            let thumb_h = (((visible as f32 / total as f32) * track_h as f32).max(s(18, view.scale) as f32) as i32).min(track_h);
-            let max_top = track_h - thumb_h;
-            let frac = if max_off > 0 { view.offset as f32 / max_off as f32 } else { 0.0 };
-            let top = pad + (max_top as f32 * frac) as i32;
-            let thumb = RECT { left: bar_x, top, right: bar_x + bar_w, bottom: top + thumb_h };
-            let thb = gdi32::CreateSolidBrush(C_TEXT_MUTED);
-            gdi32::FillRect(hdc, &thumb, thb);
-            let _ = gdi32::DeleteObject(thb);
+            draw_thin_scrollbar(hdc, w - pad - bar_w, pad, (h - pad * 2).max(1), bar_w, visible, total, view.offset, view.scale);
         }
         gdi32::SelectObject(hdc, old_font);
     }
@@ -5220,14 +5317,17 @@ unsafe extern "system" fn report_view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         }
         0x020A /* WM_MOUSEWHEEL */ => {
             if !vp.is_null() {
-                let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
                 let view = &mut *vp;
-                if delta > 0 {
-                    view.offset = view.offset.saturating_sub(3);
-                } else {
-                    view.offset = view.offset.saturating_add(3);
+                let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+                let notches = wheel_notches(&mut view.wheel_acc, delta);
+                if notches != 0 {
+                    if notches > 0 {
+                        view.offset = view.offset.saturating_sub(notches as usize);
+                    } else {
+                        view.offset = view.offset.saturating_add((-notches) as usize);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
@@ -5337,6 +5437,7 @@ unsafe fn report_dialog(parent: HWND, scale: u32, title: &str, heading: &str, bo
         wrapped: Vec::new(),
         wrap_w: 0,
         offset: 0,
+        wheel_acc: 0,
     });
 
     let view_hwnd = CreateWindowExW(
@@ -5985,6 +6086,7 @@ fn log_color(level: LogLevel) -> COLORREF {
         LogLevel::Warn => 0x0037_B5F0,
         LogLevel::Error => 0x004D_48E5,
         LogLevel::Info => C_TEXT_BODY,
+        LogLevel::Separator => C_TEXT_MUTED,
     }
 }
 
@@ -6007,9 +6109,15 @@ unsafe fn post_ui_log(hwnd: HWND, text: &str) {
 
 /// Appends a line without repainting. The caller repaints once after a burst.
 unsafe fn push_log_no_invalidate(app: &mut App, text: &str) {
+    // Phase markers drive the Inject button, they are not log content
+    if let Some(rest) = text.strip_prefix(crate::inject::PHASE_PREFIX) {
+        app.inject_phase = rest.parse().ok();
+        return;
+    }
     let level = log_level_for(text);
     if app.log.len() >= MAX_LOG_LINES {
         app.log.remove(0);
+        app.log_trimmed += 1;
     }
     app.log.push((level, text.to_string()));
 }
@@ -6147,6 +6255,14 @@ unsafe fn text_prefix_width(hdc: HDC, text: &str, byte: usize) -> i32 {
     sz.cx
 }
 
+// Layout of the log panel's thin scrollbar: (bar_x, track_top, track_h, bar_w). Shared by
+// the paint and the mouse input so the hit-test always matches what was drawn.
+fn log_bar_layout(w: i32, h: i32, scale: u32) -> (i32, i32, i32, i32) {
+    let pad = s(6, scale);
+    let bar_w = s(4, scale).max(2);
+    (w - pad - bar_w, pad, (h - pad * 2).max(1), bar_w)
+}
+
 unsafe fn paint_log_panel(hwnd: HWND, app: &mut App) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -6170,36 +6286,83 @@ unsafe fn paint_log_panel(hwnd: HWND, app: &mut App) {
     let old_font = gdi32::SelectObject(hdc, app.hfont_small);
     let line_h = s(LOG_LINE_H, scale).max(1);
     let pad = s(6, scale);
+    let bar_w = s(4, scale).max(2);
+    let text_left = s(10, scale);
+    // The scrollbar strip is always reserved, so the wrap width never changes with the line count
+    let text_right = w - pad - bar_w - s(4, scale);
+    let text_w = (text_right - text_left).max(s(20, scale));
     let visible = (((h - pad * 2) / line_h).max(1)) as usize;
-    let text_w = (w - s(20, scale)).max(s(20, scale));
 
-    if app.log.is_empty() {
+    // Keep the wrap cache in step with the log incrementally: drop cap-trimmed entries, wrap
+    // only the new ones. Wrapping everything on every paint made bursts of progress lines
+    // spend most of the UI thread measuring text; a width change (resize/scale) rebuilds once.
+    if app.log_wrap_w != text_w || app.log_entry_lines.len() > app.log.len() {
+        app.log_wrapped.clear();
+        app.log_entry_lines.clear();
+        app.log_trimmed = 0;
+        app.log_wrap_w = text_w;
+    }
+    if app.log_trimmed > 0 {
+        let n = app.log_trimmed.min(app.log_entry_lines.len());
+        let drop: usize = app.log_entry_lines.iter().take(n).sum();
+        app.log_wrapped.drain(..drop.min(app.log_wrapped.len()));
+        app.log_entry_lines.drain(..n);
+        app.log_trimmed = 0;
+    }
+    for (level, text) in app.log.iter().skip(app.log_entry_lines.len()) {
+        // Separators are one labeled rule, never wrapped
+        let parts = if *level == LogLevel::Separator {
+            vec![text.clone()]
+        } else {
+            wrap_log_text(hdc, text, text_w)
+        };
+        app.log_entry_lines.push(parts.len());
+        for part in parts {
+            app.log_wrapped.push((part, *level));
+        }
+    }
+
+    let total = app.log_wrapped.len();
+    let max_off = total.saturating_sub(visible) as i32;
+    app.log_scroll = app.log_scroll.clamp(0, max_off);
+    let off_top = (max_off - app.log_scroll) as usize;
+    app.log_total = total;
+    app.log_visible = visible;
+
+    if total == 0 {
         gdi32::SetTextColor(hdc, C_TEXT_MUTED);
         let mut trc = RECT { left: s(10, scale), top: 0, right: w - s(10, scale), bottom: h };
         let hint = wstr("No activity yet.");
         gdi32::DrawTextW(hdc, hint.as_ptr(), -1, &mut trc, DT_CENTER_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
     } else {
-        // Only wrap until the visible area is filled. The old code wrapped the newest 400
-        // entries on every paint, then drew 8-12 of them; a burst of progress lines spent most
-        // of the UI thread measuring text that was never shown.
-        let mut wrapped: Vec<(String, LogLevel)> = Vec::with_capacity(visible + 4);
-        'fill: for (level, text) in app.log.iter().rev().take(400) {
-            for line in wrap_log_text(hdc, text, text_w).into_iter().rev() {
-                wrapped.push((line, *level));
-                if wrapped.len() >= visible {
-                    break 'fill;
-                }
+        let end = (off_top + visible).min(total);
+        for (i, (line, level)) in app.log_wrapped[off_top..end].iter().enumerate() {
+            let y = pad + (i as i32) * line_h;
+            if *level == LogLevel::Separator {
+                // Labeled rule between injection runs: muted label left, hairline filling the rest
+                let label = line.strip_prefix(LOG_SEP_PREFIX).unwrap_or(line);
+                gdi32::SetTextColor(hdc, C_TEXT_MUTED);
+                let tw = log_measure(hdc, label).min(text_w);
+                let mut trc = RECT { left: text_left, top: y, right: text_left + tw, bottom: y + line_h };
+                let wt = wstr(label);
+                gdi32::DrawTextW(hdc, wt.as_ptr(), -1, &mut trc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG | 0x00008000 /* DT_END_ELLIPSIS */);
+                let rule_y = y + line_h / 2;
+                let rule = RECT { left: (text_left + tw + s(8, scale)).min(text_right), top: rule_y, right: text_right, bottom: rule_y + 1 };
+                let rb = gdi32::CreateSolidBrush(C_PANEL_BORDER);
+                gdi32::FillRect(hdc, &rule, rb);
+                let _ = gdi32::DeleteObject(rb);
+            } else {
+                let mut trc = RECT { left: text_left, top: y, right: text_right, bottom: y + line_h };
+                gdi32::SetTextColor(hdc, log_color(*level));
+                let wt = wstr(line);
+                gdi32::DrawTextW(hdc, wt.as_ptr(), -1, &mut trc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
             }
         }
-        wrapped.truncate(visible);
-        wrapped.reverse();
-        for (i, (line, level)) in wrapped.iter().enumerate() {
-            let y = pad + (i as i32) * line_h;
-            let mut trc = RECT { left: s(10, scale), top: y, right: w - s(12, scale), bottom: y + line_h };
-            gdi32::SetTextColor(hdc, log_color(*level));
-            let wt = wstr(line);
-            gdi32::DrawTextW(hdc, wt.as_ptr(), -1, &mut trc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
-        }
+    }
+
+    if total > visible {
+        let (bar_x, track_top, track_h, _) = log_bar_layout(w, h, scale);
+        draw_thin_scrollbar(hdc, bar_x, track_top, track_h, bar_w, visible, total, off_top, scale);
     }
 
     gdi32::SelectObject(hdc, old_font);
@@ -6217,8 +6380,98 @@ unsafe extern "system" fn log_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             }
             0
         }
+        0x0087 /* WM_GETDLGCODE */ => {
+            // Claim the arrow keys, so IsDialogMessageW in the main loop does not eat them
+            0x0001 /* DLGC_WANTARROWS */
+        }
         WM_LBUTTONDOWN => {
             SetFocus(hwnd);
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                if app.log_total > app.log_visible {
+                    let x = (lp & 0xFFFF) as i16 as i32;
+                    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                    let scale = resolve_scale(app.settings.ui_scale);
+                    let mut rc = RECT::default();
+                    GetClientRect(hwnd, &mut rc);
+                    let (bar_x, track_top, track_h, bar_w) = log_bar_layout(rc.right, rc.bottom, scale);
+                    // A few px of grab margin beside the thin bar
+                    if x >= bar_x - s(4, scale) && x < bar_x + bar_w + s(4, scale) {
+                        let max_off = (app.log_total - app.log_visible) as i32;
+                        let off_top = (max_off - app.log_scroll) as usize;
+                        let (top, thumb_h) = scrollbar_thumb(track_h, app.log_visible, app.log_total, off_top, s(18, scale));
+                        let thumb_top = track_top + top;
+                        if y >= thumb_top && y < thumb_top + thumb_h {
+                            app.log_drag = true;
+                            app.log_drag_offset = y - thumb_top;
+                            SetCapture(hwnd);
+                        } else {
+                            // Click on the track: page toward the click
+                            let page = app.log_visible as i32;
+                            app.log_scroll = if y < thumb_top {
+                                (app.log_scroll + page).min(max_off)
+                            } else {
+                                (app.log_scroll - page).max(0)
+                            };
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                if app.log_drag {
+                    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                    let scale = resolve_scale(app.settings.ui_scale);
+                    let mut rc = RECT::default();
+                    GetClientRect(hwnd, &mut rc);
+                    let (_, track_top, track_h, _) = log_bar_layout(rc.right, rc.bottom, scale);
+                    let (_, thumb_h) = scrollbar_thumb(track_h, app.log_visible, app.log_total, 0, s(18, scale));
+                    let max_top = (track_h - thumb_h).max(0);
+                    let max_off = app.log_total.saturating_sub(app.log_visible);
+                    let top = (y - app.log_drag_offset - track_top).clamp(0, max_top);
+                    let off_top = if max_top > 0 {
+                        (top as f32 / max_top as f32 * max_off as f32) as usize
+                    } else {
+                        0
+                    };
+                    app.log_scroll = (max_off as i32 - off_top as i32).max(0);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                if app.log_drag {
+                    app.log_drag = false;
+                    ReleaseCapture();
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED_C => {
+            if !app_ptr.is_null() {
+                (*app_ptr).log_drag = false;
+            }
+            0
+        }
+        0x020A /* WM_MOUSEWHEEL */ => {
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+                let notches = wheel_notches(&mut app.log_wheel_acc, delta);
+                if notches != 0 {
+                    let max_off = app.log_total.saturating_sub(app.log_visible) as i32;
+                    // Wheel up moves away from the newest line, like the report view
+                    app.log_scroll = (app.log_scroll + notches).clamp(0, max_off);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
             0
         }
         WM_KEYDOWN => {
@@ -6226,6 +6479,22 @@ unsafe extern "system" fn log_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 if !app_ptr.is_null() {
                     copy_log(&*app_ptr, hwnd);
                 }
+                return 0;
+            }
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                let max_off = app.log_total.saturating_sub(app.log_visible) as i32;
+                let page = app.log_visible as i32;
+                match wp {
+                    0x26 => app.log_scroll = (app.log_scroll + 1).min(max_off), // Up
+                    0x28 => app.log_scroll = (app.log_scroll - 1).max(0),       // Down
+                    0x21 => app.log_scroll = (app.log_scroll + page).min(max_off), // Page Up
+                    0x22 => app.log_scroll = (app.log_scroll - page).max(0),    // Page Down
+                    0x24 => app.log_scroll = max_off,                           // Home
+                    0x23 => app.log_scroll = 0,                                 // End
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -6241,6 +6510,10 @@ unsafe extern "system" fn log_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     601 => copy_log(app, hwnd),
                     602 => {
                         app.log.clear();
+                        app.log_wrapped.clear();
+                        app.log_entry_lines.clear();
+                        app.log_trimmed = 0;
+                        app.log_scroll = 0;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     _ => {}
@@ -6287,8 +6560,7 @@ struct PickerState {
     windowed_only: bool,
     // None forces a rebuild on the next refresh (used when the filter changes)
     last_procs: Option<Vec<(u32, String)>>,
-    icon_cache: HashMap<String, i32>,
-    himl: HANDLE,
+    icon_cache: HashMap<String, HICON>,
     scale: u32,
     selected_name: String,
     selected_pid: u32,
@@ -6300,6 +6572,8 @@ struct PickerState {
     pending_icons: Vec<PendingIcon>,
     sort_col: usize,
     sort_asc: bool,
+    /// Divides the 150 ms picker timer so process/window re-enumeration runs at ~3 Hz
+    tick: u32,
 }
 
 unsafe fn get_picker_selected_info(lv: HWND) -> Option<(String, u32)> {
@@ -6411,32 +6685,26 @@ unsafe fn refresh_picker_if_changed(lv: HWND, filter: &str, windowed_only: bool,
     let mut reselect_idx: Option<i32> = None;
     state.pending_icons.clear();
     for (idx, (pid, ref name)) in current_filtered.iter().enumerate() {
-        // Icons not cached yet are loaded by load_pending_icons, so rows appear without waiting
-        let icon_idx = match state.icon_cache.get(&name.to_ascii_lowercase()) {
-            Some(&c_idx) => c_idx,
-            None => {
-                let key = name.to_ascii_lowercase();
-                let alternates = pids_by_name.get(&key).cloned().unwrap_or_default();
-                let idx = if let Some(hicon) = fetch_icon_with_alternates(*pid, true, &alternates) {
-                    let r = ImageList_ReplaceIcon(state.himl, -1, hicon);
-                    DestroyIcon(hicon);
-                    r
-                } else {
-                    -1
-                };
-                state.icon_cache.insert(key, idx);
-                idx
-            }
-        };
+        // Uncached names go to the background queue; the visible page is fetched right after
+        // the rebuild, so rows on screen never wait for it. A failed fetch stays uncached and
+        // is retried on the next rebuild instead of hiding the icon for the whole session.
+        let key = name.to_ascii_lowercase();
+        if !state.icon_cache.contains_key(&key) {
+            let alternates = pids_by_name.get(&key).cloned().unwrap_or_default();
+            state.pending_icons.push(PendingIcon {
+                row: idx as i32,
+                pid: *pid,
+                name: name.clone(),
+                alternates,
+            });
+        }
 
         let wname = wstr(name);
         let mut item = LVITEMW {
-            mask: LVIF_TEXT_C | LVIF_IMAGE_C,
+            mask: LVIF_TEXT_C,
             iItem: idx as i32,
             iSubItem: 0,
             pszText: wname.as_ptr() as *mut u16,
-            // Always set the image: rows without an icon must not inherit image 0
-            iImage: if icon_idx >= 0 { icon_idx } else { I_IMAGENONE_C },
             ..Default::default()
         };
         let row = SendMessageW(lv, LVM_INSERTITEMW, 0, &mut item as *mut _ as LPARAM) as i32;
@@ -6494,6 +6762,9 @@ unsafe fn refresh_picker_if_changed(lv: HWND, filter: &str, windowed_only: bool,
     SendMessageW(lv, WM_SETREDRAW, 1, 0);
     InvalidateRect(lv, std::ptr::null(), 0);
 
+    // Icons for the rows now on screen, before the background queue gets to them
+    load_visible_icons(lv, state);
+
     state.last_procs = Some(current_filtered);
 }
 
@@ -6521,11 +6792,11 @@ unsafe fn update_picker_preview_card(hwnd: HWND, st: *mut PickerState) {
     }
 }
 
-// Text and image index of one cell of an owner-drawn list.
-unsafe fn picker_cell(lv: HWND, row: i32, sub: i32) -> (Vec<u16>, i32) {
+// Text of one cell of an owner-drawn list.
+unsafe fn picker_cell(lv: HWND, row: i32, sub: i32) -> Vec<u16> {
     let mut buf = [0u16; 260];
     let mut item = LVITEMW {
-        mask: LVIF_TEXT_C | LVIF_IMAGE_C,
+        mask: LVIF_TEXT_C,
         iItem: row,
         iSubItem: sub,
         pszText: buf.as_mut_ptr(),
@@ -6534,11 +6805,11 @@ unsafe fn picker_cell(lv: HWND, row: i32, sub: i32) -> (Vec<u16>, i32) {
     };
     SendMessageW(lv, LVM_GETITEMW_ID, 0, &mut item as *mut _ as LPARAM);
     let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    (buf[..len].to_vec(), item.iImage)
+    buf[..len].to_vec()
 }
 
 // Process row in the dark palette (same look as the main ITEMS list): icon, name, PID, arch.
-unsafe fn draw_picker_row(dis: &DRAWITEMSTRUCT, himl: HANDLE, scale: u32) {
+unsafe fn draw_picker_row(dis: &DRAWITEMSTRUCT, icons: &HashMap<String, HICON>, scale: u32) {
     let hdc = dis.hDC;
     let rc = dis.rcItem;
     let row = dis.itemID as i32;
@@ -6565,7 +6836,7 @@ unsafe fn draw_picker_row(dis: &DRAWITEMSTRUCT, himl: HANDLE, scale: u32) {
     let mut col_left = rc.left;
     for sub in 0..3 {
         let col_w = SendMessageW(lv, 0x1000 + 29 /* LVM_GETCOLUMNWIDTH */, sub as WPARAM, 0) as i32;
-        let (text, icon) = picker_cell(lv, row, sub);
+        let text = picker_cell(lv, row, sub);
         let mut trc = RECT {
             left: col_left + pad,
             top: rc.top,
@@ -6574,8 +6845,9 @@ unsafe fn draw_picker_row(dis: &DRAWITEMSTRUCT, himl: HANDLE, scale: u32) {
         };
         if sub == 0 {
             let icon_y = rc.top + (rc.bottom - rc.top - icon_sz) / 2;
-            if icon >= 0 {
-                ImageList_Draw(himl, icon, hdc, col_left + pad, icon_y, ILD_TRANSPARENT_C);
+            let key = String::from_utf16_lossy(&text).to_ascii_lowercase();
+            if let Some(&hicon) = icons.get(&key) {
+                DrawIconEx(hdc, col_left + pad, icon_y, hicon, icon_sz, icon_sz, 0, NULL_HANDLE, 0x0003 /* DI_NORMAL */);
             }
             // No icon means no icon: never paint the generic Windows application icon here.
             trc.left += icon_sz + s(8, scale);
@@ -6597,40 +6869,50 @@ struct PendingIcon {
     alternates: Vec<u32>,
 }
 
-// Loads icons for the next few rows that lack one. Runs from the picker's timer, so the list
-// appears at once and the icons fill in row by row.
+// Loads icons for the next few queued rows. Runs from the picker's timer, so the list
+// appears at once and the icons fill in row by row behind the visible page.
 unsafe fn load_pending_icons(lv: HWND, state: &mut PickerState, budget: usize) {
     let n = budget.min(state.pending_icons.len());
     let batch: Vec<PendingIcon> = state.pending_icons.drain(..n).collect();
     for item in batch {
         let cache_key = item.name.to_ascii_lowercase();
-        let icon_idx = match state.icon_cache.get(&cache_key) {
-            Some(&c_idx) => c_idx,
-            None => {
-                let new_idx = if let Some(hicon) = fetch_icon_with_alternates(item.pid, true, &item.alternates) {
-                    let r = ImageList_ReplaceIcon(state.himl, -1, hicon);
-                    DestroyIcon(hicon);
-                    r
-                } else {
-                    -1
-                };
-                state.icon_cache.insert(cache_key, new_idx);
-                new_idx
-            }
-        };
-        if icon_idx >= 0 {
-            let mut img = LVITEMW {
-                mask: LVIF_IMAGE_C,
-                iItem: item.row,
-                iSubItem: 0,
-                iImage: icon_idx,
-                ..Default::default()
-            };
-            SendMessageW(lv, LVM_SETITEMW, 0, &mut img as *mut _ as LPARAM);
-            // Setting only the image repaints just the icon strip; redraw the whole row so the
-            // rest of it is painted with the icon in place
+        if state.icon_cache.contains_key(&cache_key) {
+            continue;
+        }
+        if let Some(hicon) = fetch_icon_with_alternates(item.pid, true, &item.alternates) {
+            state.icon_cache.insert(cache_key, hicon);
             SendMessageW(lv, 0x1000 + 21 /* LVM_REDRAWITEMS */, item.row as WPARAM, item.row as LPARAM);
         }
+    }
+}
+
+// Fetches icons for the rows currently on screen, synchronously. Scrolling must not show
+// empty icon slots waiting on the background queue: a visible page is a couple of dozen
+// rows and the shell caches icon lookups, so this stays within a few tens of milliseconds.
+unsafe fn load_visible_icons(lv: HWND, state: &mut PickerState) {
+    let top = SendMessageW(lv, 0x1000 + 16 /* LVM_GETTOPINDEX */, 0, 0) as i32;
+    let per_page = SendMessageW(lv, LVM_GETCOUNTPERPAGE_C, 0, 0) as i32;
+    let count = SendMessageW(lv, 0x1000 + 4 /* LVM_GETITEMCOUNT */, 0, 0) as i32;
+    if top < 0 || per_page <= 0 || count <= 0 {
+        return;
+    }
+    let end = (top + per_page + 1).min(count);
+    let mut loaded = false;
+    for row in top..end {
+        let key = String::from_utf16_lossy(&picker_cell(lv, row, 0)).to_ascii_lowercase();
+        if state.icon_cache.contains_key(&key) {
+            continue;
+        }
+        let pid = String::from_utf16_lossy(&picker_cell(lv, row, 1)).parse::<u32>().unwrap_or(0);
+        if let Some(hicon) = fetch_icon_with_alternates(pid, true, &[]) {
+            state.icon_cache.insert(key, hicon);
+            loaded = true;
+        }
+    }
+    if loaded {
+        let icons = &state.icon_cache;
+        state.pending_icons.retain(|p| !icons.contains_key(&p.name.to_ascii_lowercase()));
+        SendMessageW(lv, 0x1000 + 21 /* LVM_REDRAWITEMS */, top as WPARAM, (end - 1) as LPARAM);
     }
 }
 
@@ -6707,19 +6989,14 @@ unsafe fn process_picker_dialog(parent: HWND, scale: u32, cache: &mut PickerCach
     let lv_rgn = CreateRoundRectRgn(0, 0, lv_w, lv_h, s(R_CARD, scale) * 2, s(R_CARD, scale) * 2);
     SetWindowRgn(lv, lv_rgn, 1);
 
-    // Attach Small ImageList (16x16)
-    // The image list is reused across openings; icons in it are only rebuilt if the scale changes
-    if cache.himl.is_null() || cache.himl_scale != scale {
-        if !cache.himl.is_null() {
-            ImageList_Destroy(cache.himl);
+    // Cached icons are drawn at the current pixel size; a scale change invalidates them
+    if cache.icon_scale != scale {
+        for (_, hicon) in cache.icons.drain() {
+            DestroyIcon(hicon);
         }
-        cache.himl = ImageList_Create(s(16, scale) as i32, s(16, scale) as i32, ILC_COLOR32 | ILC_MASK, 30, 30);
-        cache.himl_scale = scale;
-        cache.icons.clear();
+        cache.icon_scale = scale;
         cache.arch.clear();
     }
-    let himl = cache.himl;
-    SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_SMALL, himl as LPARAM);
 
     let header = SendMessageW(lv, LVM_GETHEADER_ID, 0, 0) as HWND;
     if !header.is_null() {
@@ -6746,8 +7023,8 @@ unsafe fn process_picker_dialog(parent: HWND, scale: u32, cache: &mut PickerCach
         filter: String::new(),
         windowed_only: false,
         last_procs: None,
-        icon_cache: HashMap::new(),
-        himl,
+        // Restored like the arch cache, so a reopened picker draws known icons at once
+        icon_cache: std::mem::take(&mut cache.icons),
         scale,
         selected_name: String::new(),
         selected_pid: 0,
@@ -6758,11 +7035,13 @@ unsafe fn process_picker_dialog(parent: HWND, scale: u32, cache: &mut PickerCach
         pending_icons: Vec::new(),
         sort_col: 0,
         sort_asc: true,
+        tick: 0,
     };
     SetPropW(hwnd, wstr("PickerState").as_ptr(), &mut state as *mut _ as HANDLE);
 
     refresh_picker_if_changed(lv, "", false, &mut state);
-    load_pending_icons(lv, &mut state, 16);
+    load_pending_icons(lv, &mut state, 8);
+    load_visible_icons(lv, &mut state);
 
     // If an item exists, select first row
     let item_count = SendMessageW(lv, 0x1000 + 4 /* LVM_GETITEMCOUNT */, 0, 0) as i32;
@@ -6976,7 +7255,7 @@ unsafe extern "system" fn picker_dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             } else if dis.CtlType == ODT_LISTVIEW {
                 let st = GetPropW(hwnd, wstr("PickerState").as_ptr()) as *mut PickerState;
                 if !st.is_null() {
-                    draw_picker_row(dis, (*st).himl, (*st).scale);
+                    draw_picker_row(dis, &(*st).icon_cache, (*st).scale);
                 }
                 return 1;
             }
@@ -6987,9 +7266,25 @@ unsafe extern "system" fn picker_dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 let st = GetPropW(hwnd, wstr("PickerState").as_ptr()) as *mut PickerState;
                 let lv = GetDlgItem(hwnd, IDC_PROC_LIST);
                 if !st.is_null() && !lv.is_null() {
-                    refresh_picker_if_changed(lv, &(*st).filter, (*st).windowed_only, &mut *st);
+                    (*st).tick = (*st).tick.wrapping_add(1);
+                    // Re-enumerating processes and windows is the costly part: every other tick
+                    // (~3 Hz). Icons fill every tick in small batches so the UI stays responsive.
+                    if (*st).tick % 2 == 0 {
+                        refresh_picker_if_changed(lv, &(*st).filter, (*st).windowed_only, &mut *st);
+                    }
+                    load_visible_icons(lv, &mut *st);
                     load_pending_icons(lv, &mut *st, 8);
                 }
+            }
+            0
+        }
+        WM_APP_PICKER_VISIBLE => {
+            // Posted by the list subclass when the view scrolls: fetch the newly visible
+            // page now, so fast scrolling never shows rows waiting on the background queue
+            let st = GetPropW(hwnd, wstr("PickerState").as_ptr()) as *mut PickerState;
+            let lv = GetDlgItem(hwnd, IDC_PROC_LIST);
+            if !st.is_null() && !lv.is_null() {
+                load_visible_icons(lv, &mut *st);
             }
             0
         }
@@ -7064,6 +7359,32 @@ unsafe extern "system" fn picker_dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 }
 
 // ===== Settings Dialog (Fully Scaled & Sleek) =====
+// Main-page style section header: small muted text above a card, not inside it (see the
+// "MODULES TO INJECT" / "LOG" labels in paint_main_double_buffered).
+unsafe fn paint_section_label(hdc: HDC, x: i32, y: i32, w: i32, text: &str, scale: u32, font: HFONT) {
+    let old = gdi32::SelectObject(hdc, font);
+    gdi32::SetBkMode(hdc, gdi32::TRANSPARENT);
+    gdi32::SetTextColor(hdc, C_TEXT_HEAD);
+    // Full line height for the small font, so descenders (g, y) are never clipped
+    let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + s(18, scale) };
+    let wt = wstr(text);
+    gdi32::DrawTextW(hdc, wt.as_ptr(), -1, &mut rc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
+    gdi32::SelectObject(hdc, old);
+}
+
+// Plain rounded card in the main window's style: C_PANEL fill, 1px border, no inner title.
+unsafe fn paint_plain_card(hdc: HDC, x: i32, y: i32, w: i32, h: i32, scale: u32) {
+    let pen = gdi32::CreatePen(gdi32::PS_SOLID, 1, C_PANEL_BORDER);
+    let brush = gdi32::CreateSolidBrush(C_PANEL);
+    let op = gdi32::SelectObject(hdc, pen);
+    let ob = gdi32::SelectObject(hdc, brush);
+    round_rect(hdc, x, y, x + w, y + h, s(R_CARD, scale), s(R_CARD, scale));
+    gdi32::SelectObject(hdc, ob);
+    gdi32::SelectObject(hdc, op);
+    let _ = gdi32::DeleteObject(pen);
+    let _ = gdi32::DeleteObject(brush);
+}
+
 unsafe fn paint_dialog_card(hdc: HDC, x: i32, y: i32, w: i32, h: i32, title: &str, scale: u32) {
     let p_pen = gdi32::CreatePen(gdi32::PS_SOLID, 1, C_PANEL_BORDER);
     let p_brush = gdi32::CreateSolidBrush(C_PANEL);
@@ -7136,63 +7457,63 @@ unsafe fn show_settings_dialog(parent: HWND, app: &mut App) {
     uxtheme::allow_dark_mode_for_window(hwnd);
     apply_app_icons(hwnd);
 
-    let card_w = s(BASE_SETTINGS_W - 32, scale);
+    // Two columns of cards at the main window's width, same grammar as the main page:
+    // section labels above plain cards, 16px margins, 8px column gap.
+    let col_w = s(240, scale);
+    let cw = col_w - s(24, scale);
+    let lx = s(28, scale);
+    let rx = s(276, scale);
 
-    // 1. Options Checkboxes
-    let c_auto = mk(hwnd, hinst, WC_BUTTON_S, "Auto-inject when process opens", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(42, scale), card_w - s(24, scale), s(22, scale), IDC_SET_AUTO, font);
+    // Left column: AUTO-INJECT card, then GLOBAL TIMING card
+    let c_auto = mk(hwnd, hinst, WC_BUTTON_S, "Auto-inject on process start", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, lx, s(44, scale), cw, s(22, scale), IDC_SET_AUTO, font);
     subclass_checkbox(c_auto, app.settings.auto_inject);
 
-    let c_close = mk(hwnd, hinst, WC_BUTTON_S, "Close injector automatically after injection", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(68, scale), card_w - s(24, scale), s(22, scale), IDC_SET_CLOSE, font);
+    let c_close = mk(hwnd, hinst, WC_BUTTON_S, "Close injector after inject", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, lx, s(70, scale), cw, s(22, scale), IDC_SET_CLOSE, font);
     subclass_checkbox(c_close, app.settings.close_on_inject);
 
-    let c_stealth = mk(hwnd, hinst, WC_BUTTON_S, "Stealth inject (ErasePE + HideModule + hide debugger)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(94, scale), card_w - s(24, scale), s(22, scale), IDC_SET_STEALTH, font);
-    subclass_checkbox(c_stealth, app.settings.stealth_inject);
-
-    let c_erase = mk(hwnd, hinst, WC_BUTTON_S, "Erase PE headers from memory", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(120, scale), card_w - s(24, scale), s(22, scale), IDC_SET_ERASE, font);
-    subclass_checkbox(c_erase, app.settings.erase_pe);
-
-    let c_hide = mk(hwnd, hinst, WC_BUTTON_S, "Hide injected module from PEB InLoadOrder list", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(146, scale), card_w - s(24, scale), s(22, scale), IDC_SET_HIDE, font);
-    subclass_checkbox(c_hide, app.settings.hide_module);
-
-    let c_hdbg = mk(hwnd, hinst, WC_BUTTON_S, "ThreadHideFromDebugger (Anti-Debug flag)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(172, scale), card_w - s(24, scale), s(22, scale), IDC_SET_HDBG, font);
-    subclass_checkbox(c_hdbg, app.settings.advanced.hide_from_debugger);
-
-    // Auto-inject behaviour
-    let c_wait_win = mk(hwnd, hinst, WC_BUTTON_S, "Wait for the target window before injecting", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(242, scale), card_w - s(24, scale), s(22, scale), IDC_SET_WAIT_WINDOW, font);
+    let c_wait_win = mk(hwnd, hinst, WC_BUTTON_S, "Wait for target window", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, lx, s(96, scale), cw, s(22, scale), IDC_SET_WAIT_WINDOW, font);
     subclass_checkbox(c_wait_win, app.settings.auto_wait_window);
-    let c_retry = mk(hwnd, hinst, WC_BUTTON_S, "Retry a failed file two more times", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(266, scale), card_w - s(24, scale), s(22, scale), IDC_SET_RETRY, font);
+    let c_retry = mk(hwnd, hinst, WC_BUTTON_S, "Retry failed files twice", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, lx, s(122, scale), cw, s(22, scale), IDC_SET_RETRY, font);
     subclass_checkbox(c_retry, app.settings.auto_retry);
-    let c_children = mk(hwnd, hinst, WC_BUTTON_S, "Also inject child processes that have a window", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(290, scale), card_w - s(24, scale), s(22, scale), IDC_SET_CHILDREN, font);
+    let c_children = mk(hwnd, hinst, WC_BUTTON_S, "Inject windowed children", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, lx, s(148, scale), cw, s(22, scale), IDC_SET_CHILDREN, font);
     subclass_checkbox(c_children, app.settings.inject_children);
 
-    let e_child = mk_ex(hwnd, hinst, WC_EDIT_S, &app.settings.auto_child_filter, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, s(160, scale), s(324, scale), s(220, scale), s(20, scale), IDC_SET_CHILD_FILTER, font);
+    // Wells are 32 tall with a 22 tall edit inset 5, exactly the main page's target input:
+    // a tighter inset makes the themed edit's border collide with the well's border
+    let e_child = mk_ex(hwnd, hinst, WC_EDIT_S, &app.settings.auto_child_filter, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, lx + s(5, scale), s(197, scale), cw - s(10, scale), s(22, scale), IDC_SET_CHILD_FILTER, font);
     uxtheme::set_theme(e_child, "DarkMode_CFD");
     subclass_edit(e_child);
-    let e_title = mk_ex(hwnd, hinst, WC_EDIT_S, &app.settings.auto_window_title, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, s(168, scale), s(364, scale), s(212, scale), s(20, scale), IDC_SET_TITLE_FILTER, font);
+    let e_title = mk_ex(hwnd, hinst, WC_EDIT_S, &app.settings.auto_window_title, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, lx + s(5, scale), s(251, scale), cw - s(10, scale), s(22, scale), IDC_SET_TITLE_FILTER, font);
     uxtheme::set_theme(e_title, "DarkMode_CFD");
     subclass_edit(e_title);
 
-    // 2. Global timing (centered white text, inside styled rounded container)
-    let e_del = mk_ex(hwnd, hinst, WC_EDIT_S, &format!("{}", app.settings.delay), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER_C | 0x0001 /* ES_CENTER */, 0, s(205, scale), s(448, scale), s(80, scale), s(20, scale), IDC_DELAY, font);
+    let e_del = mk_ex(hwnd, hinst, WC_EDIT_S, &format!("{}", app.settings.delay), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER_C | 0x0001 /* ES_CENTER */, 0, s(173, scale), s(335, scale), s(66, scale), s(22, scale), IDC_DELAY, font);
     uxtheme::set_theme(e_del, "DarkMode_CFD");
     subclass_edit(e_del);
 
-    let e_del_b = mk_ex(hwnd, hinst, WC_EDIT_S, &format!("{}", app.settings.delay_between), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER_C | 0x0001 /* ES_CENTER */, 0, s(225, scale), s(482, scale), s(80, scale), s(20, scale), IDC_DELAY_BETWEEN, font);
+    let e_del_b = mk_ex(hwnd, hinst, WC_EDIT_S, &format!("{}", app.settings.delay_between), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER_C | 0x0001 /* ES_CENTER */, 0, s(173, scale), s(371, scale), s(66, scale), s(22, scale), IDC_DELAY_BETWEEN, font);
     uxtheme::set_theme(e_del_b, "DarkMode_CFD");
     subclass_edit(e_del_b);
 
-    // 3. Advanced Tools Buttons
-    let btn_w = s(170, scale);
-    let btn_gap = s(8, scale);
-    let start_x = s(16, scale) + (card_w - (btn_w * 2 + btn_gap)) / 2;
-    let b_scr = mk(hwnd, hinst, WC_BUTTON_S, "PE Scrambler Settings...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, start_x, s(554, scale), btn_w, s(32, scale), IDC_SCRAMBLE_BTN, font_bold);
+    // Right column: CLOAKING & EVASION card (ThreadHideFromDebugger lives in Advanced
+    // Cloaking only, not duplicated here), then INTERFACE and SETTINGS SCOPE cards
+    let c_stealth = mk(hwnd, hinst, WC_BUTTON_S, "Stealth inject (combined)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx, s(44, scale), cw, s(22, scale), IDC_SET_STEALTH, font);
+    subclass_checkbox(c_stealth, app.settings.stealth_inject);
+
+    let c_erase = mk(hwnd, hinst, WC_BUTTON_S, "Erase PE headers in memory", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx, s(88, scale), cw, s(22, scale), IDC_SET_ERASE, font);
+    subclass_checkbox(c_erase, app.settings.erase_pe);
+
+    let c_hide = mk(hwnd, hinst, WC_BUTTON_S, "Hide module from PEB list", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx, s(114, scale), cw, s(22, scale), IDC_SET_HIDE, font);
+    subclass_checkbox(c_hide, app.settings.hide_module);
+
+    // Side-by-side like the main page's Add/Clear pair, so both columns end level
+    let b_scr = mk(hwnd, hinst, WC_BUTTON_S, "Scrambler…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx, s(146, scale), (cw - s(8, scale)) / 2, s(32, scale), IDC_SCRAMBLE_BTN, font_bold);
     subclass_button(b_scr, false);
 
-    let b_adv = mk(hwnd, hinst, WC_BUTTON_S, "Advanced Cloaking...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, start_x + btn_w + btn_gap, s(554, scale), btn_w, s(32, scale), IDC_ADV_BTN, font_bold);
+    let b_adv = mk(hwnd, hinst, WC_BUTTON_S, "Advanced…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx + (cw - s(8, scale)) / 2 + s(8, scale), s(146, scale), (cw - s(8, scale)) / 2, s(32, scale), IDC_ADV_BTN, font_bold);
     subclass_button(b_adv, false);
 
-    // 4. Interface UI Scale Dropdown (Custom Owner-Drawn Obsidian)
-    let combo_scale = mk_ex(hwnd, hinst, WC_COMBOBOX_S, "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST_C | CBS_HASSTRINGS_C, 0, s(132, scale), s(634, scale), card_w - s(144, scale), s(200, scale), IDC_SCALE_COMBO, font);
+    let combo_scale = mk_ex(hwnd, hinst, WC_COMBOBOX_S, "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST_C | CBS_HASSTRINGS_C, 0, s(344, scale), s(232, scale), s(148, scale), s(200, scale), IDC_SCALE_COMBO, font);
     SendMessageW(combo_scale, CB_SETDROPPEDWIDTH, s(240, scale) as WPARAM, 0);
     fit_combo_closed_height(combo_scale, scale);
     SendMessageW(combo_scale, CB_SETITEMHEIGHT, 0, s(26, scale) as LPARAM);
@@ -7219,22 +7540,22 @@ unsafe fn show_settings_dialog(parent: HWND, app: &mut App) {
     SendMessageW(combo_scale, CB_SETCURSEL, active_scale_idx as WPARAM, 0);
     subclass_combobox(combo_scale, scale, C_PANEL, font);
 
-    // 5. Settings scope: one setup for everything, or one per target process
-    let c_perproc = mk(hwnd, hinst, WC_BUTTON_S, "Remember a separate setup for each process", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(714, scale), card_w - s(24, scale), s(22, scale), IDC_SET_PERPROC, font);
-    subclass_checkbox(c_perproc, app.settings.scope == SettingsScope::PerProcess);
-
-    // Log-only mode: no modal popups, everything goes to the activity log
-    let c_logonly = mk(hwnd, hinst, WC_BUTTON_S, "Log only: no popup dialogs (errors go to the log)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), s(740, scale), card_w - s(24, scale), s(22, scale), IDC_SET_LOGONLY, font);
+    // Log-only mode belongs to the interface card: it changes how feedback is shown
+    let c_logonly = mk(hwnd, hinst, WC_BUTTON_S, "Log only (no popups)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx, s(276, scale), cw, s(22, scale), IDC_SET_LOGONLY, font);
     subclass_checkbox(c_logonly, app.settings.log_only);
 
-    // 6. Bottom About / Cancel / Save (Save is the rightmost, like the main window's primary action)
-    let b_about = mk(hwnd, hinst, WC_BUTTON_S, "About", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(16, scale), s(774, scale), s(88, scale), s(32, scale), IDC_ABOUT, font_bold);
+    // Settings scope: one setup for everything, or one per target process
+    let c_perproc = mk(hwnd, hinst, WC_BUTTON_S, "Remember setup per process", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, rx, s(352, scale), cw, s(22, scale), IDC_SET_PERPROC, font);
+    subclass_checkbox(c_perproc, app.settings.scope == SettingsScope::PerProcess);
+
+    // Footer action row, like the main window's bottom row (Save is the rightmost primary)
+    let b_about = mk(hwnd, hinst, WC_BUTTON_S, "About", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(16, scale), s(428, scale), s(88, scale), s(32, scale), IDC_ABOUT, font_bold);
     subclass_button(b_about, false);
 
-    let b_cancel = mk(hwnd, hinst, WC_BUTTON_S, "Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(BASE_SETTINGS_W - 16 - 120 - 8 - 96, scale), s(774, scale), s(96, scale), s(32, scale), 2, font_bold);
+    let b_cancel = mk(hwnd, hinst, WC_BUTTON_S, "Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(BASE_SETTINGS_W - 16 - 120 - 8 - 96, scale), s(428, scale), s(96, scale), s(32, scale), 2, font_bold);
     subclass_button(b_cancel, false);
 
-    let b_ok = mk(hwnd, hinst, WC_BUTTON_S, "Save Settings", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(BASE_SETTINGS_W - 16 - 120, scale), s(774, scale), s(120, scale), s(32, scale), 1, font_bold);
+    let b_ok = mk(hwnd, hinst, WC_BUTTON_S, "Save Settings", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(BASE_SETTINGS_W - 16 - 120, scale), s(428, scale), s(120, scale), s(32, scale), 1, font_bold);
     subclass_button(b_ok, true);
     add_debug_controls(hwnd, hinst, scale, font_bold);
 
@@ -7269,7 +7590,6 @@ unsafe fn show_settings_dialog(parent: HWND, app: &mut App) {
                 app.settings.stealth_inject = get_checkbox_state(c_stealth);
                 app.settings.erase_pe = get_checkbox_state(c_erase);
                 app.settings.hide_module = get_checkbox_state(c_hide);
-                app.settings.advanced.hide_from_debugger = get_checkbox_state(c_hdbg);
 
                 let mut b = [0u16; 16];
                 if GetWindowTextW(e_del, b.as_mut_ptr(), 16) > 0 {
@@ -7343,21 +7663,6 @@ unsafe extern "system" fn settings_dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             gdi32::SetBkColor(hdc, C_INPUT_BG);
             app_brush(hwnd, |a| a.input_brush)
         }
-        0x020A /* WM_MOUSEWHEEL */ => {
-            // Route the wheel to the log whenever the cursor is over it, focused or not
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            let panel = GetDlgItem(hwnd, IDC_LOG_PANEL);
-            if !panel.is_null() {
-                let mut prc = RECT::default();
-                GetWindowRect(panel, &mut prc);
-                if pt.x >= prc.left && pt.x < prc.right && pt.y >= prc.top && pt.y < prc.bottom {
-                    SendMessageW(panel, msg, wp, lp);
-                    return 0;
-                }
-            }
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
         WM_CTLCOLORSTATIC => {
             let hdc = wp as HDC;
             gdi32::SetTextColor(hdc, C_TEXT_BODY);
@@ -7401,86 +7706,76 @@ unsafe extern "system" fn settings_dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             gdi32::FillRect(mem_dc, &rc, brush);
             let _ = gdi32::DeleteObject(brush);
 
-            let w = s(BASE_SETTINGS_W - 32, scale);
+            let col_w = s(240, scale);
+            let font_name = wstr("Segoe UI");
+            let font = gdi32::CreateFontW(s(-15, scale), 0, 0, 0, gdi32::FW_NORMAL, 0, 0, 0, gdi32::DEFAULT_CHARSET, 0, 0, gdi32::CLEARTYPE_QUALITY, 0, font_name.as_ptr());
+            let font_small = gdi32::CreateFontW(s(-14, scale), 0, 0, 0, gdi32::FW_NORMAL, 0, 0, 0, gdi32::DEFAULT_CHARSET, 0, 0, gdi32::CLEARTYPE_QUALITY, 0, font_name.as_ptr());
 
-            paint_dialog_card(mem_dc, s(16, scale), s(14, scale), w, s(192, scale), "CLOAKING & EVASION OPTIONS", scale);
-            paint_dialog_card(mem_dc, s(16, scale), s(214, scale), w, s(190, scale), "AUTO-INJECT", scale);
-            paint_dialog_card(mem_dc, s(16, scale), s(412, scale), w, s(106, scale), "GLOBAL TIMING & DELAY", scale);
+            // Section labels above plain cards, the main page's grammar
+            // Labels sit 20 above their card (18px line + 2px gap), 10 below the previous card
+            paint_section_label(mem_dc, s(16, scale), s(12, scale), col_w, "AUTO-INJECT", scale, font_small);
+            paint_section_label(mem_dc, s(16, scale), s(296, scale), col_w, "GLOBAL TIMING", scale, font_small);
+            paint_section_label(mem_dc, s(264, scale), s(12, scale), col_w, "CLOAKING & EVASION", scale, font_small);
+            paint_section_label(mem_dc, s(264, scale), s(200, scale), col_w, "INTERFACE", scale, font_small);
+            paint_section_label(mem_dc, s(264, scale), s(320, scale), col_w, "SETTINGS SCOPE", scale, font_small);
 
-            // In the global timing card: rounded input containers with a 1px border
+            // Both columns end level at y412: no leftover empty region in either one
+            paint_plain_card(mem_dc, s(16, scale), s(32, scale), col_w, s(254, scale), scale);
+            paint_plain_card(mem_dc, s(16, scale), s(316, scale), col_w, s(96, scale), scale);
+            paint_plain_card(mem_dc, s(264, scale), s(32, scale), col_w, s(158, scale), scale);
+            paint_plain_card(mem_dc, s(264, scale), s(220, scale), col_w, s(90, scale), scale);
+            paint_plain_card(mem_dc, s(264, scale), s(340, scale), col_w, s(72, scale), scale);
+
+            // Input wells: the two auto-inject filters and the two timing fields
             let ipen = gdi32::CreatePen(gdi32::PS_SOLID, 1, C_PANEL_BORDER);
             let ibrush = gdi32::CreateSolidBrush(C_INPUT_BG);
             let o_ip = gdi32::SelectObject(mem_dc, ipen);
             let o_ib = gdi32::SelectObject(mem_dc, ibrush);
-            round_rect(mem_dc, s(203, scale), s(442, scale), s(287, scale), s(474, scale), s(R_INPUT, scale), s(R_INPUT, scale));
-            round_rect(mem_dc, s(223, scale), s(476, scale), s(307, scale), s(508, scale), s(R_INPUT, scale), s(R_INPUT, scale));
+            round_rect(mem_dc, s(28, scale), s(192, scale), s(244, scale), s(224, scale), s(R_INPUT, scale), s(R_INPUT, scale));
+            round_rect(mem_dc, s(28, scale), s(246, scale), s(244, scale), s(278, scale), s(R_INPUT, scale), s(R_INPUT, scale));
+            round_rect(mem_dc, s(168, scale), s(330, scale), s(244, scale), s(362, scale), s(R_INPUT, scale), s(R_INPUT, scale));
+            round_rect(mem_dc, s(168, scale), s(366, scale), s(244, scale), s(398, scale), s(R_INPUT, scale), s(R_INPUT, scale));
             gdi32::SelectObject(mem_dc, o_ib);
             gdi32::SelectObject(mem_dc, o_ip);
             let _ = gdi32::DeleteObject(ipen);
             let _ = gdi32::DeleteObject(ibrush);
 
-            let font_name = wstr("Segoe UI");
-            let font = gdi32::CreateFontW(s(-15, scale), 0, 0, 0, gdi32::FW_NORMAL, 0, 0, 0, gdi32::DEFAULT_CHARSET, 0, 0, gdi32::CLEARTYPE_QUALITY, 0, font_name.as_ptr());
             let old_f = gdi32::SelectObject(mem_dc, font);
             gdi32::SetBkMode(mem_dc, gdi32::TRANSPARENT);
             gdi32::SetTextColor(mem_dc, C_TEXT_HEAD);
 
-            let mut rc_l1 = RECT { left: s(28, scale), top: s(442, scale), right: s(252, scale), bottom: s(474, scale) };
-            let wl1 = wstr("Global start delay (ms):");
+            let mut rc_l1 = RECT { left: s(28, scale), top: s(330, scale), right: s(160, scale), bottom: s(362, scale) };
+            let wl1 = wstr("Start delay (ms):");
             gdi32::DrawTextW(mem_dc, wl1.as_ptr(), -1, &mut rc_l1, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
 
-            let mut rc_l2 = RECT { left: s(28, scale), top: s(476, scale), right: s(252, scale), bottom: s(508, scale) };
-            let wl2 = wstr("Global between DLLs (ms):");
+            let mut rc_l2 = RECT { left: s(28, scale), top: s(366, scale), right: s(160, scale), bottom: s(398, scale) };
+            let wl2 = wstr("Between DLLs (ms):");
             gdi32::DrawTextW(mem_dc, wl2.as_ptr(), -1, &mut rc_l2, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
 
-            // Auto-inject filters: rounded input containers and labels
-            let ipen2 = gdi32::CreatePen(gdi32::PS_SOLID, 1, C_PANEL_BORDER);
-            let ibrush2 = gdi32::CreateSolidBrush(C_INPUT_BG);
-            let o_ip2 = gdi32::SelectObject(mem_dc, ipen2);
-            let o_ib2 = gdi32::SelectObject(mem_dc, ibrush2);
-            round_rect(mem_dc, s(158, scale), s(318, scale), s(382, scale), s(350, scale), s(R_INPUT, scale), s(R_INPUT, scale));
-            round_rect(mem_dc, s(166, scale), s(358, scale), s(382, scale), s(390, scale), s(R_INPUT, scale), s(R_INPUT, scale));
-            gdi32::SelectObject(mem_dc, o_ib2);
-            gdi32::SelectObject(mem_dc, o_ip2);
-            let _ = gdi32::DeleteObject(ipen2);
-            let _ = gdi32::DeleteObject(ibrush2);
+            let mut rc_sc = RECT { left: s(276, scale), top: s(232, scale), right: s(340, scale), bottom: s(264, scale) };
+            let w_sc = wstr("UI zoom:");
+            gdi32::DrawTextW(mem_dc, w_sc.as_ptr(), -1, &mut rc_sc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
 
-            let mut rc_cf = RECT { left: s(28, scale), top: s(318, scale), right: s(240, scale), bottom: s(350, scale) };
+            // Small labels above the filter wells, then the muted hint lines
+            gdi32::SelectObject(mem_dc, font_small);
+            let mut rc_cf = RECT { left: s(28, scale), top: s(174, scale), right: s(244, scale), bottom: s(192, scale) };
             let w_cf = wstr("Child name filter:");
             gdi32::DrawTextW(mem_dc, w_cf.as_ptr(), -1, &mut rc_cf, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
-            let mut rc_tf = RECT { left: s(28, scale), top: s(358, scale), right: s(240, scale), bottom: s(390, scale) };
+            let mut rc_tf = RECT { left: s(28, scale), top: s(228, scale), right: s(244, scale), bottom: s(246, scale) };
             let w_tf = wstr("Window title filter:");
             gdi32::DrawTextW(mem_dc, w_tf.as_ptr(), -1, &mut rc_tf, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
 
-            // Card 3: TOOLS
-            paint_dialog_card(mem_dc, s(16, scale), s(526, scale), w, s(72, scale), "ADVANCED PE TOOLS", scale);
-
-            // Card 4: INTERFACE & DISPLAY
-            paint_dialog_card(mem_dc, s(16, scale), s(606, scale), w, s(72, scale), "INTERFACE & DISPLAY", scale);
-
-            let mut rc_sc = RECT { left: s(28, scale), top: s(634, scale), right: s(128, scale), bottom: s(666, scale) };
-            let w_sc = wstr("UI Zoom Scale:");
-            gdi32::DrawTextW(mem_dc, w_sc.as_ptr(), -1, &mut rc_sc, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
-
-            // Card 5: SETTINGS SCOPE
-            paint_dialog_card(mem_dc, s(16, scale), s(686, scale), w, s(80, scale), "SETTINGS SCOPE", scale);
-            // The hint gets its own smaller font and a full line height, so descenders fit
-            let font_small = gdi32::CreateFontW(s(-14, scale), 0, 0, 0, gdi32::FW_NORMAL, 0, 0, 0, gdi32::DEFAULT_CHARSET, 0, 0, gdi32::CLEARTYPE_QUALITY, 0, font_name.as_ptr());
-            gdi32::SelectObject(mem_dc, font_small);
             gdi32::SetTextColor(mem_dc, C_TEXT_MUTED);
-            let mut rc_scope = RECT {
-                left: s(28, scale),
-                top: s(738, scale),
-                right: s(16, scale) + w - s(12, scale),
-                bottom: s(762, scale),
-            };
-            let w_scope = wstr("One setup for everything, or one for each target.");
+            let mut rc_st = RECT { left: s(276, scale), top: s(66, scale), right: s(492, scale), bottom: s(84, scale) };
+            let w_st = wstr("ErasePE + HideModule + anti-debug");
+            gdi32::DrawTextW(mem_dc, w_st.as_ptr(), -1, &mut rc_st, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
+            let mut rc_scope = RECT { left: s(276, scale), top: s(382, scale), right: s(492, scale), bottom: s(400, scale) };
+            let w_scope = wstr("One setup for all, or per target.");
             gdi32::DrawTextW(mem_dc, w_scope.as_ptr(), -1, &mut rc_scope, DT_LEFT_FLAG | DT_VCENTER_FLAG | DT_SINGLELINE_FLAG | DT_NOPREFIX_FLAG);
-            gdi32::SelectObject(mem_dc, font);
-            let _ = gdi32::DeleteObject(font_small);
 
             gdi32::SelectObject(mem_dc, old_f);
             let _ = gdi32::DeleteObject(font);
+            let _ = gdi32::DeleteObject(font_small);
 
             gdi32::BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem_dc, 0, 0, SRCCOPY);
             gdi32::SelectObject(mem_dc, old_bm);
@@ -7541,7 +7836,7 @@ unsafe fn scramble_options_dialog(parent: HWND, sc: &mut ScrambleOptions, scale:
     RegisterClassExW(&wc);
 
     let dlg_w = s(420, scale);
-    let dlg_h = s(296, scale);
+    let dlg_h = s(450, scale);
 
     let mut wr = RECT { left: 0, top: 0, right: dlg_w, bottom: dlg_h };
     AdjustWindowRect(&mut wr, WS_CAPTION | WS_SYSMENU, 0);
@@ -7574,18 +7869,25 @@ unsafe fn scramble_options_dialog(parent: HWND, sc: &mut ScrambleOptions, scale:
     uxtheme::allow_dark_mode_for_window(hwnd);
     apply_app_icons(hwnd);
 
+    // Every option the scrambler implements. ShiftSectionMemory is deliberately not listed:
+    // it needs a full PE rebase and the scrambler skips it with a warning (see pe/scrambler.rs).
     let items = [
         ("Scramble PE header fields", sc.scramble_header_fields),
         ("Remove debug data / CV directories", sc.remove_debug_data),
         ("Remove useless / junk data", sc.remove_useless_data),
+        ("Rename sections", sc.rename_sections),
+        ("Strip section type flags", sc.strip_section_characteristics),
+        ("Shift raw section offsets", sc.shift_section_data),
         ("Modify assembly prologue signatures", sc.modify_assembly_code),
         ("Modify import table structure", sc.modify_import_table),
         ("Move relocation table", sc.move_relocation_table),
         ("Insert decoy extra sections", sc.insert_extra_sections),
+        ("Create entry-point trampoline", sc.create_new_entry_point),
+        ("Create fake debug PDB name", sc.create_fake_debug_directory),
     ];
 
     let mut cbs = Vec::new();
-    let mut cur_y = s(42, scale);
+    let mut cur_y = s(52, scale);
     for (text, initial) in items {
         let cb = mk(hwnd, hinst, WC_BUTTON_S, text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), cur_y, dlg_w - s(56, scale), s(22, scale), 400 + cbs.len() as i32, font);
         subclass_checkbox(cb, initial);
@@ -7615,10 +7917,15 @@ unsafe fn scramble_options_dialog(parent: HWND, sc: &mut ScrambleOptions, scale:
                 sc.scramble_header_fields = get_checkbox_state(cbs[0]);
                 sc.remove_debug_data = get_checkbox_state(cbs[1]);
                 sc.remove_useless_data = get_checkbox_state(cbs[2]);
-                sc.modify_assembly_code = get_checkbox_state(cbs[3]);
-                sc.modify_import_table = get_checkbox_state(cbs[4]);
-                sc.move_relocation_table = get_checkbox_state(cbs[5]);
-                sc.insert_extra_sections = get_checkbox_state(cbs[6]);
+                sc.rename_sections = get_checkbox_state(cbs[3]);
+                sc.strip_section_characteristics = get_checkbox_state(cbs[4]);
+                sc.shift_section_data = get_checkbox_state(cbs[5]);
+                sc.modify_assembly_code = get_checkbox_state(cbs[6]);
+                sc.modify_import_table = get_checkbox_state(cbs[7]);
+                sc.move_relocation_table = get_checkbox_state(cbs[8]);
+                sc.insert_extra_sections = get_checkbox_state(cbs[9]);
+                sc.create_new_entry_point = get_checkbox_state(cbs[10]);
+                sc.create_fake_debug_directory = get_checkbox_state(cbs[11]);
             }
             break;
         }
@@ -7647,7 +7954,7 @@ unsafe fn advanced_options_dialog(parent: HWND, adv: &mut AdvancedOptions, scale
     RegisterClassExW(&wc);
 
     let dlg_w = s(390, scale);
-    let dlg_h = s(224, scale);
+    let dlg_h = s(234, scale);
 
     let mut wr = RECT { left: 0, top: 0, right: dlg_w, bottom: dlg_h };
     AdjustWindowRect(&mut wr, WS_CAPTION | WS_SYSMENU, 0);
@@ -7688,7 +7995,7 @@ unsafe fn advanced_options_dialog(parent: HWND, adv: &mut AdvancedOptions, scale
     ];
 
     let mut cbs = Vec::new();
-    let mut cur_y = s(42, scale);
+    let mut cur_y = s(52, scale);
     for (text, initial) in items {
         let cb = mk(hwnd, hinst, WC_BUTTON_S, text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(28, scale), cur_y, dlg_w - s(56, scale), s(22, scale), 500 + cbs.len() as i32, font);
         subclass_checkbox(cb, initial);
@@ -7740,7 +8047,7 @@ unsafe fn add_debug_controls(hwnd: HWND, hinst: HINSTANCE, scale: u32, font: HFO
     if std::env::var("BLACKBOX_DEBUG_POPUPS").is_err() {
         return;
     }
-    let b = mk(hwnd, hinst, WC_BUTTON_S, "Test popups", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(116, scale), s(774, scale), s(120, scale), s(32, scale), IDC_DEBUG_POPUPS, font);
+    let b = mk(hwnd, hinst, WC_BUTTON_S, "Test popups", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, s(116, scale), s(428, scale), s(120, scale), s(32, scale), IDC_DEBUG_POPUPS, font);
     subclass_button(b, false);
 }
 
@@ -8795,7 +9102,12 @@ unsafe extern "system" fn generic_modal_dlg_proc(hwnd: HWND, msg: u32, wp: WPARA
 
             if !title_ptr.is_null() {
                 let card_title = from_wsz(title_ptr);
-                paint_dialog_card(mem_dc, s(16, scale), s(14, scale), rc.right - s(32, scale), rc.bottom - s(76, scale), &card_title, scale);
+                // Main-page grammar: section label above a plain card, not a title inside it
+                let font_name = wstr("Segoe UI");
+                let font_small = gdi32::CreateFontW(s(-14, scale), 0, 0, 0, gdi32::FW_NORMAL, 0, 0, 0, gdi32::DEFAULT_CHARSET, 0, 0, gdi32::CLEARTYPE_QUALITY, 0, font_name.as_ptr());
+                paint_section_label(mem_dc, s(16, scale), s(14, scale), rc.right - s(32, scale), &card_title, scale, font_small);
+                let _ = gdi32::DeleteObject(font_small);
+                paint_plain_card(mem_dc, s(16, scale), s(32, scale), rc.right - s(32, scale), rc.bottom - s(94, scale), scale);
             }
 
             gdi32::BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem_dc, 0, 0, SRCCOPY);
@@ -8804,39 +9116,6 @@ unsafe extern "system" fn generic_modal_dlg_proc(hwnd: HWND, msg: u32, wp: WPARA
             let _ = gdi32::DeleteDC(mem_dc);
 
             EndPaint(hwnd, &ps);
-            0
-        }
-        WM_SETCURSOR => {
-            let scale = GetPropW(hwnd, wstr("Scale").as_ptr()) as u32;
-            let scale = if scale > 0 { scale } else { 100 };
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            ScreenToClient(hwnd, &mut pt);
-            if about_link_at(hwnd, scale, pt.x, pt.y).is_some() {
-                SetCursor(LoadCursorW(NULL_HANDLE, 32649usize as *const u16));
-                1
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-        }
-        WM_LBUTTONUP => {
-            let scale = GetPropW(hwnd, wstr("Scale").as_ptr()) as u32;
-            let scale = if scale > 0 { scale } else { 100 };
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            ScreenToClient(hwnd, &mut pt);
-            if let Some(url) = about_link_at(hwnd, scale, pt.x, pt.y) {
-                let verb = wstr("open");
-                let target = wstr(url);
-                let _ = crate::win32::shell32::ShellExecuteW(
-                    hwnd,
-                    verb.as_ptr(),
-                    target.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    crate::win32::shell32::SW_SHOWNORMAL,
-                );
-            }
             0
         }
         WM_DRAWITEM => {
@@ -8984,22 +9263,29 @@ pub fn run() -> i32 {
             panel_brush: gdi32::CreateSolidBrush(C_PANEL),
             input_brush: gdi32::CreateSolidBrush(C_INPUT_BG),
             injecting: false,
+            inject_phase: None,
+            inject_started: None,
             proc_title: "Waiting for process...".to_string(),
             proc_sub: "PID: N/A".to_string(),
             proc_icon: None,
             arch_cache: HashMap::new(),
             picker_cache: PickerCache::new(),
+            status_tick: 0,
             active_profile,
             log: Vec::new(),
             log_scroll: 0,
             log_total: 0,
             log_visible: 0,
             log_wrapped: Vec::new(),
+            log_entry_lines: Vec::new(),
+            log_wrap_w: 0,
+            log_trimmed: 0,
             log_sel_anchor: None,
             log_sel_end: None,
             log_selecting: false,
             log_drag: false,
             log_drag_offset: 0,
+            log_wheel_acc: 0,
         });
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as LONG_PTR);
@@ -9050,6 +9336,106 @@ pub fn run() -> i32 {
 
 pub fn run_gui() -> i32 {
     run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_levels_parse_prefixes() {
+        assert_eq!(log_level_for("[+] done"), LogLevel::Success);
+        assert_eq!(log_level_for("[!] failed"), LogLevel::Error);
+        assert_eq!(log_level_for("[-] skipped"), LogLevel::Warn);
+        assert_eq!(log_level_for("[*] working"), LogLevel::Info);
+        assert_eq!(log_level_for("plain text"), LogLevel::Info);
+    }
+
+    #[test]
+    fn separator_lines_are_their_own_level() {
+        let line = log_separator_line("Inject → game.exe (PID 1234)");
+        assert!(line.starts_with(LOG_SEP_PREFIX));
+        assert_eq!(log_level_for(&line), LogLevel::Separator);
+        assert_eq!(line.strip_prefix(LOG_SEP_PREFIX), Some("Inject → game.exe (PID 1234)"));
+        // Ordinary lines that merely contain the marker are not separators
+        assert_eq!(log_level_for("[*] see ── rule"), LogLevel::Info);
+    }
+
+    #[test]
+    fn scrollbar_thumb_fills_track_when_everything_fits() {
+        let (top, thumb_h) = scrollbar_thumb(100, 10, 8, 0, 18);
+        assert_eq!(top, 0);
+        assert_eq!(thumb_h, 100);
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_offset() {
+        // 200 lines, 20 visible -> max offset 180; thumb = 10% of track, clamped to min 18
+        let (top0, h) = scrollbar_thumb(100, 20, 200, 0, 18);
+        assert_eq!(top0, 0);
+        assert_eq!(h, 18);
+        let (top_end, _) = scrollbar_thumb(100, 20, 200, 180, 18);
+        assert_eq!(top_end, 100 - 18);
+        let (top_mid, _) = scrollbar_thumb(100, 20, 200, 90, 18);
+        assert_eq!(top_mid, (100 - 18) / 2);
+    }
+
+    #[test]
+    fn scrollbar_thumb_clamps_out_of_range_offset() {
+        let (top, _) = scrollbar_thumb(100, 20, 200, 9999, 18);
+        assert_eq!(top, 100 - 18);
+        let (top, h) = scrollbar_thumb(10, 20, 200, 0, 18);
+        assert_eq!(top, 0);
+        assert_eq!(h, 10); // min thumb never exceeds the track
+    }
+
+    #[test]
+    fn wheel_accumulates_small_deltas() {
+        let mut acc = 0;
+        // Four 30-delta messages are one physical notch: only the last one may scroll
+        assert_eq!(wheel_notches(&mut acc, 30), 0);
+        assert_eq!(wheel_notches(&mut acc, 30), 0);
+        assert_eq!(wheel_notches(&mut acc, 30), 0);
+        assert_eq!(wheel_notches(&mut acc, 30), 1);
+        assert_eq!(wheel_notches(&mut acc, -120), -1);
+        assert_eq!(wheel_notches(&mut acc, -30), 0);
+        assert_eq!(wheel_notches(&mut acc, -90), -1);
+        assert_eq!(acc, 0);
+    }
+
+    #[test]
+    fn phase_names_match_phase_ids() {
+        use crate::inject::{
+            PHASE_ALLOC, PHASE_DLLMAIN, PHASE_IMPORTS, PHASE_PROTECT, PHASE_RELOC, PHASE_TLS,
+            PHASE_VERIFY,
+        };
+        let ids = [
+            PHASE_ALLOC,
+            PHASE_RELOC,
+            PHASE_IMPORTS,
+            PHASE_PROTECT,
+            PHASE_TLS,
+            PHASE_DLLMAIN,
+            PHASE_VERIFY,
+        ];
+        assert_eq!(PHASE_NAMES.len(), ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(*id as usize, i, "button labels are indexed by the emitted phase id");
+            assert!(!PHASE_NAMES[i].is_empty());
+        }
+    }
+
+    #[test]
+    fn log_bar_layout_matches_paint_constants() {
+        let (bar_x, track_top, track_h, bar_w) = log_bar_layout(500, 120, 100);
+        assert_eq!(bar_w, 4);
+        assert_eq!(track_top, 6);
+        assert_eq!(track_h, 108);
+        assert_eq!(bar_x, 500 - 6 - 4);
+        // The bar scales with the UI scale and never drops below 2px wide
+        let (_, _, _, bar_w) = log_bar_layout(500, 120, 40);
+        assert_eq!(bar_w, 2);
+    }
 }
 
 

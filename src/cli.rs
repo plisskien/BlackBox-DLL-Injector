@@ -644,7 +644,8 @@ pub fn run() -> i32 {
         if let Some(module) = &cmd.unload {
             let logger = |line: &str| out(line);
             match crate::queue::unload(pid, module, cmd.wipe_headers, &logger) {
-                Ok(()) => out("[+] unloaded"),
+                Ok(true) => out("[+] unloaded"),
+                Ok(false) => out("[-] headers erased; manual-mapped module stays loaded"),
                 Err(e) => {
                     out(&format!("[!] unload failed: {e}"));
                     validate_failed = true;
@@ -1050,7 +1051,12 @@ fn inject(settings: &Settings, cmd: &Command) -> i32 {
         base: settings.inject_options(),
         retries: cmd.retry,
     };
-    let logger = |line: &str| out(line);
+    let logger = |line: &str| {
+        // Phase markers are UI-only progress, not console output
+        if !line.starts_with(crate::inject::PHASE_PREFIX) {
+            out(line);
+        }
+    };
     let result = crate::queue::run(pid, &modules, &qopts, &logger);
 
     if let Some(crash) = &result.crash {

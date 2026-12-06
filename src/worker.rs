@@ -51,7 +51,7 @@ pub fn auto_inject_loop(shared: Arc<std::sync::Mutex<Shared>>) {
         }
 
         let log = |line: &str| post_log(hwnd, line);
-        log(&format!("[*] Auto-inject: {} [{}]", found.name, found.pid));
+        log(&crate::ui::log_separator_line(&format!("Auto-inject → {} (PID {})", found.name, found.pid)));
 
         // Games often show the process before their window exists
         if wait_window {
@@ -86,17 +86,20 @@ pub fn auto_inject_loop(shared: Arc<std::sync::Mutex<Shared>>) {
                 if injected_pids.contains(&child) || !queue::process_has_window(child) {
                     continue;
                 }
-                if !child_filter.is_empty() {
-                    let name = crate::process::enumerate()
-                        .into_iter()
-                        .find(|p| p.pid == child)
-                        .map(|p| p.name.to_lowercase())
-                        .unwrap_or_default();
-                    if !name.contains(&child_filter) {
-                        continue;
-                    }
+                let child_name = crate::process::enumerate()
+                    .into_iter()
+                    .find(|p| p.pid == child)
+                    .map(|p| p.name)
+                    .unwrap_or_default();
+                if !child_filter.is_empty() && !child_name.to_lowercase().contains(&child_filter) {
+                    continue;
                 }
-                log(&format!("[*] Auto-inject: child {child}"));
+                let child_label = if child_name.is_empty() {
+                    format!("PID {child}")
+                } else {
+                    format!("{child_name} (PID {child})")
+                };
+                log(&crate::ui::log_separator_line(&format!("Auto-inject → {child_label}")));
                 let child_run = queue::run(child, &modules, &qopts, &log);
                 any_failure |= !child_run.failed.is_empty();
                 injected_pids.insert(child);

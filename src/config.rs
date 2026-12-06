@@ -413,7 +413,7 @@ impl Settings {
             s.inject_children = get_dw(key, "InjectChildren").unwrap_or(0) != 0;
             s.auto_child_filter = get_sz(key, "AutoChildFilter").unwrap_or_default();
             s.auto_window_title = get_sz(key, "AutoWindowTitle").unwrap_or_default();
-        s.log_only = get_dw(key, "LogOnly").unwrap_or(0) != 0;
+            s.log_only = get_dw(key, "LogOnly").unwrap_or(0) != 0;
             let raw_scale = get_dw(key, "UiScale").unwrap_or(0);
             s.ui_scale = if raw_scale == 0 { 0 } else { raw_scale.clamp(75, 150) };
 
@@ -513,7 +513,7 @@ impl Settings {
             set_dw(key, "InjectChildren", self.inject_children as u32);
             set_sz(key, "AutoChildFilter", &self.auto_child_filter);
             set_sz(key, "AutoWindowTitle", &self.auto_window_title);
-        set_dw(key, "LogOnly", if self.log_only { 1 } else { 0 });
+            set_dw(key, "LogOnly", if self.log_only { 1 } else { 0 });
             set_dw(
                 key,
                 "RememberPerProcess",

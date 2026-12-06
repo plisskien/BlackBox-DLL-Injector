@@ -98,6 +98,7 @@ pub fn inject(h: HANDLE, arch: Arch, load_path: &str, opts: &InjectOptions, log:
     remote_write(h, stub_addr, &stub)?;
 
     let result = (|| -> Result<usize, String> {
+        log(&super::phase_line(super::PHASE_DLLMAIN));
         let th = create_remote_thread(h, arch, stub_addr, 0, opts.effective_hide_thread())?;
         let _g = HandleGuard(th);
         let st = match wait_thread_status(th, 60_000) {

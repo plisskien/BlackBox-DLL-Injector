@@ -869,6 +869,41 @@ pub struct InjectJob {
     pub opts: InjectOptions,
 }
 
+// Injection phases, reported through the log channel so the UI can show live progress on
+// the Inject button. Loader-based methods skip the manual-map-only phases.
+pub const PHASE_ALLOC: u32 = 0;
+pub const PHASE_RELOC: u32 = 1;
+pub const PHASE_IMPORTS: u32 = 2;
+pub const PHASE_PROTECT: u32 = 3;
+pub const PHASE_TLS: u32 = 4;
+pub const PHASE_DLLMAIN: u32 = 5;
+pub const PHASE_VERIFY: u32 = 6;
+
+/// Reserved prefix of a phase marker line. The UI turns these into button progress instead
+/// of log lines; no human-readable log line starts with this control character.
+pub const PHASE_PREFIX: &str = "\u{1}phase:";
+
+pub fn phase_line(id: u32) -> String {
+    format!("{PHASE_PREFIX}{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_markers_round_trip() {
+        for id in 0..7u32 {
+            let line = phase_line(id);
+            assert!(line.starts_with(PHASE_PREFIX));
+            assert_eq!(line.strip_prefix(PHASE_PREFIX).unwrap().parse::<u32>().ok(), Some(id));
+        }
+        // Ordinary log lines must never be mistaken for phase markers
+        assert!("[*] ordinary line".strip_prefix(PHASE_PREFIX).is_none());
+        assert!("[+] done".strip_prefix(PHASE_PREFIX).is_none());
+    }
+}
+
 /// Validate + dispatch. Returns injected remote base (manual map) or module base estimate.
 pub fn inject(pid: u32, dll_path: &str, opts: &InjectOptions, log: Logger) -> Result<usize, String> {
     let image = kernel32::read_file(dll_path)?;
@@ -935,6 +970,7 @@ pub fn inject(pid: u32, dll_path: &str, opts: &InjectOptions, log: Logger) -> Re
     // APC can fire after this process exits, so its temp file must outlive the run.
     let keep_temp = opts.method == 5;
 
+    log(&phase_line(PHASE_ALLOC));
     let inject_result = (|| -> Result<usize, String> {
         match opts.method {
             0 => standard::inject(h, arch, &load_path, opts, log),

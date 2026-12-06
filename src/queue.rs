@@ -217,6 +217,7 @@ pub fn run(pid: u32, modules: &[Module], opts: &QueueOptions, log: Logger) -> Qu
             match inject::inject(pid, &m.path, &file_opts, log) {
                 Ok(base) => {
                     let method = file_opts.method;
+                    log(&inject::phase_line(inject::PHASE_VERIFY));
                     let verification = match &watched {
                         Some(w) => diag::verify_module(w, &m.path, method, base, 1200),
                         None => diag::Verification { path: m.path.clone(), method, base, alive: true, ..Default::default() },
@@ -502,8 +503,9 @@ pub fn check_missing_vcredist(pid: u32, modules: &[Module]) -> Option<(Arch, Vec
 
 /// Unloads a module from the target with a remote FreeLibrary. Optionally zeroes the PE
 /// headers first. Manual-mapped or hidden modules do not show up in the PEB and cannot be
-/// unloaded this way.
-pub fn unload(pid: u32, module_name: &str, wipe_headers: bool, log: Logger) -> Result<(), String> {
+/// unloaded this way. Ok(true) means the module was really unloaded; Ok(false) means only
+/// its headers could be erased (manual map) and it stays mapped in the target.
+pub fn unload(pid: u32, module_name: &str, wipe_headers: bool, log: Logger) -> Result<bool, String> {
     let rights = PROCESS_CREATE_THREAD
         | PROCESS_QUERY_INFORMATION
         | PROCESS_VM_OPERATION
@@ -534,7 +536,7 @@ pub fn unload(pid: u32, module_name: &str, wipe_headers: bool, log: Logger) -> R
                 log(&format!(
                     "[!] {module_name} stays mapped in the target: a manual-mapped module cannot be FreeLibrary'd"
                 ));
-                return Ok(());
+                return Ok(false);
             }
             return Err(format!(
                 "'{module_name}' is not loaded in the target (manual-mapped modules can only be cleaned up when this injector mapped them in this session)"
@@ -564,7 +566,7 @@ pub fn unload(pid: u32, module_name: &str, wipe_headers: bool, log: Logger) -> R
         return Err("FreeLibrary returned FALSE (the DLL refused to unload in DllMain)".into());
     }
     log(&format!("[+] Unloaded {name} (base {base:#x})"));
-    Ok(())
+    Ok(true)
 }
 
 fn wipe_remote_headers(h: HANDLE, base: usize, log: Logger) {

@@ -66,6 +66,7 @@ where
     remote_write(h, stub_addr, &stub)?;
 
     let result = (|| -> Result<usize, String> {
+        log(&super::phase_line(super::PHASE_DLLMAIN));
         let th = create_thread(stub_addr)?;
         let _g = HandleGuard(th);
         match wait_thread_status(th, LOAD_TIMEOUT_MS) {

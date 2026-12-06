@@ -30,6 +30,7 @@ pub fn inject(
     let path_addr = remote_alloc(h, path.len() * 2, PAGE_READWRITE)?;
     remote_write(h, path_addr, &path_as_bytes(&path))?;
 
+    log(&super::phase_line(super::PHASE_DLLMAIN));
     let (queued, total) = queue_to_threads(pid, loadlib, path_addr);
     log(&format!(
         "[*] Queued LoadLibraryW as an APC on {} of {} thread(s)",

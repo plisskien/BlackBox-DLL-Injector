@@ -208,6 +208,7 @@ fn try_thread(
         }
 
         // Redirect execution.
+        log(&super::phase_line(super::PHASE_DLLMAIN));
         saved.set_rip(stub_addr);
         if let Err(e) = set_context(th, arch, &saved) {
             let _ = remote_free(h, buf);
